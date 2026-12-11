@@ -13,6 +13,7 @@ import {
   type BuckItPrismaClient,
   type ProviderConnectionStatus,
   type ProviderType,
+  type QuotaConfidence,
   type StorageProviderConnection,
 } from "@buckit/db";
 import {
@@ -43,6 +44,7 @@ import {
 } from "./adapters/google-drive.js";
 import { S3CompatibleProviderAdapter, type S3HealthTransport } from "./adapters/s3-compatible.js";
 import { PROVIDER_CAPABILITIES, type ProviderCapabilities } from "./contract.js";
+import { DEFAULT_QUOTA_STALE_AFTER_SECONDS, evaluateQuotaSnapshot } from "./quota.js";
 import { ProviderConnectionRepository, ProviderOAuthStateRepository } from "./repository.js";
 import {
   completeGoogleDriveOAuthInputSchema,
@@ -78,6 +80,14 @@ export interface SanitizedProviderConnection {
   quotaUsedBytes: string | null;
   quotaAvailableBytes: string | null;
   quotaSyncedAt: Date | null;
+  quotaConfidence: QuotaConfidence;
+  quotaIsStale: boolean;
+  quotaObservationAgeSeconds: number | null;
+  quotaIsGuaranteed: false;
+  quotaDisclaimer: string;
+  reservedBytes: string;
+  rateLimitedUntil: Date | null;
+  consecutiveFailures: number;
   lastHealthCheckAt: Date | null;
   lastHealthStatus: string | null;
   lastErrorCode: string | null;
@@ -95,17 +105,37 @@ export class ProviderConfigurationError extends IdentityError {
 }
 
 export class ProviderOperationError extends IdentityError {
-  constructor(code: string, httpStatus: number, message: string) {
+  readonly retryAfterSeconds: number | undefined;
+
+  constructor(code: string, httpStatus: number, message: string, retryAfterSeconds?: number) {
     super(code, httpStatus, message);
     this.name = "ProviderOperationError";
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
-function toSanitizedConnection(row: StorageProviderConnection): SanitizedProviderConnection {
+export function toSanitizedConnection(
+  row: StorageProviderConnection,
+  staleAfterSeconds = DEFAULT_QUOTA_STALE_AFTER_SECONDS,
+  now = new Date(),
+): SanitizedProviderConnection {
   const publicConfig =
     row.publicConfig && typeof row.publicConfig === "object" && !Array.isArray(row.publicConfig)
       ? (row.publicConfig as Record<string, unknown>)
       : {};
+
+  const evaluated = evaluateQuotaSnapshot({
+    providerType: row.providerType,
+    status: row.status,
+    quotaTotalBytes: row.quotaTotalBytes,
+    quotaUsedBytes: row.quotaUsedBytes,
+    quotaAvailableBytes: row.quotaAvailableBytes,
+    reservedBytes: row.reservedBytes,
+    quotaSyncedAt: row.quotaSyncedAt,
+    rateLimitedUntil: row.rateLimitedUntil,
+    staleAfterSeconds,
+    now,
+  });
 
   return {
     id: row.id,
@@ -123,6 +153,14 @@ function toSanitizedConnection(row: StorageProviderConnection): SanitizedProvide
     quotaAvailableBytes:
       row.quotaAvailableBytes !== null ? row.quotaAvailableBytes.toString() : null,
     quotaSyncedAt: row.quotaSyncedAt,
+    quotaConfidence: evaluated.confidence,
+    quotaIsStale: evaluated.isStale,
+    quotaObservationAgeSeconds: evaluated.ageSeconds,
+    quotaIsGuaranteed: false,
+    quotaDisclaimer: evaluated.disclaimer,
+    reservedBytes: row.reservedBytes.toString(),
+    rateLimitedUntil: row.rateLimitedUntil,
+    consecutiveFailures: row.consecutiveFailures,
     lastHealthCheckAt: row.lastHealthCheckAt,
     lastHealthStatus: row.lastHealthStatus,
     lastErrorCode: row.lastErrorCode,
@@ -228,7 +266,7 @@ export class ProviderConnectionService {
       PERMISSIONS.PROVIDER_READ,
     );
     const rows = await this.connectionRepo.listByOrganization(this.prisma, context.organizationId);
-    return rows.map(toSanitizedConnection);
+    return rows.map((row) => toSanitizedConnection(row));
   }
 
   async getConnection(
@@ -510,6 +548,7 @@ export class ProviderConnectionService {
           quotaUsedBytes: quota.supported ? quota.usedBytes : null,
           quotaAvailableBytes: quota.supported ? quota.availableBytes : null,
           quotaSyncedAt: now,
+          quotaConfidence: "HIGH",
           lastHealthCheckAt: now,
           lastHealthStatus: "ok",
           createdById: actor.userId,
@@ -575,7 +614,7 @@ export class ProviderConnectionService {
   }
 
   private async performGoogleDriveRefresh(
-    actor: AuthenticatedActor,
+    actor: AuthenticatedActor | null,
     row: StorageProviderConnection,
   ): Promise<StorageProviderConnection> {
     const { config, transport } = this.requireGoogleOAuth();
@@ -586,6 +625,16 @@ export class ProviderConnectionService {
       aad,
       googleDriveCredentialsSchema,
     );
+
+    const auditActor = actor
+      ? auditActorFields(actor)
+      : {
+          actorUserId: null,
+          actorSessionId: null,
+          ipAddress: null,
+          userAgent: "buckit-worker",
+          requestId: null,
+        };
 
     try {
       const refreshed = await transport.refreshAccessToken({
@@ -608,12 +657,14 @@ export class ProviderConnectionService {
           encryptionKeyId: envelope.keyId,
           tokenExpiresAt: refreshed.expiresAt ?? null,
           status: "CONNECTED",
+          consecutiveFailures: 0,
+          rateLimitedUntil: null,
           lastErrorCode: null,
           lastErrorMessage: null,
         });
 
         await this.auditRepo.record(tx, {
-          ...auditActorFields(actor),
+          ...auditActor,
           organizationId: row.organizationId,
           action: "provider.token_refreshed",
           targetType: "storage_provider_connection",
@@ -634,15 +685,19 @@ export class ProviderConnectionService {
         .replaceAll(creds.accessToken, "[REDACTED]")
         .replaceAll(creds.refreshToken, "[REDACTED]");
 
+      const isRevoked = code === "OAUTH_REVOKED" || code === "OAUTH_TOKEN_INVALID";
+
       await runInTransaction(this.prisma, async (tx) => {
         await this.connectionRepo.update(tx, row.organizationId, row.id, {
-          status: "ERROR",
+          status: isRevoked ? "ERROR" : "DEGRADED",
+          quotaConfidence: isRevoked ? "UNKNOWN" : "LOW",
+          consecutiveFailures: row.consecutiveFailures + 1,
           lastErrorCode: code,
           lastErrorMessage: safeMessage,
         });
 
         await this.auditRepo.record(tx, {
-          ...auditActorFields(actor),
+          ...auditActor,
           organizationId: row.organizationId,
           action: "provider.auth_error",
           targetType: "storage_provider_connection",
@@ -652,10 +707,210 @@ export class ProviderConnectionService {
       });
 
       if (error instanceof GoogleDriveTransportError) {
-        throw new ProviderOperationError(error.code, error.httpStatus, safeMessage);
+        throw new ProviderOperationError(
+          error.code,
+          error.httpStatus,
+          safeMessage,
+          error.retryAfterSeconds,
+        );
       }
       throw error;
     }
+  }
+
+  private async runGoogleDriveHealthSync(
+    actor: AuthenticatedActor | null,
+    initialRow: StorageProviderConnection,
+    now = new Date(),
+  ) {
+    let row = initialRow;
+    const isExpiringSoon =
+      row.tokenExpiresAt !== null &&
+      row.tokenExpiresAt.getTime() <= now.getTime() + TOKEN_REFRESH_BUFFER_MS;
+    if (isExpiringSoon) {
+      row = await this.performGoogleDriveRefresh(actor, row);
+    }
+
+    const activeRow = row;
+    const aad = connectionAad(activeRow.organizationId, activeRow.id);
+    const publicConfig = googleDrivePublicConfigSchema.parse(activeRow.publicConfig);
+    const creds = await decryptJsonCredential(
+      this.kms,
+      activeRow.credentialsEncrypted,
+      aad,
+      googleDriveCredentialsSchema,
+    );
+    const health = await this.googleAdapter.checkHealth({
+      config: publicConfig,
+      credentials: creds,
+    });
+
+    const isRateLimited = health.errorCode === "RATE_LIMITED";
+    const isAuthError =
+      health.errorCode === "OAUTH_TOKEN_INVALID" || health.errorCode === "OAUTH_REVOKED";
+    const nextFailures = health.healthy ? 0 : activeRow.consecutiveFailures + 1;
+    const nextStatus: ProviderConnectionStatus = health.healthy
+      ? "CONNECTED"
+      : isAuthError
+        ? "ERROR"
+        : isRateLimited
+          ? "DEGRADED"
+          : nextFailures >= 3
+            ? "ERROR"
+            : "DEGRADED";
+
+    const rateLimitedUntil =
+      isRateLimited && health.retryAfterSeconds !== undefined
+        ? new Date(health.checkedAt.getTime() + health.retryAfterSeconds * 1000)
+        : health.healthy
+          ? null
+          : activeRow.rateLimitedUntil;
+
+    const nextConfidence: QuotaConfidence = health.healthy
+      ? "HIGH"
+      : isAuthError
+        ? "UNKNOWN"
+        : isRateLimited
+          ? "LOW"
+          : activeRow.quotaConfidence;
+
+    const auditActor = actor
+      ? auditActorFields(actor)
+      : {
+          actorUserId: null,
+          actorSessionId: null,
+          ipAddress: null,
+          userAgent: "buckit-worker",
+          requestId: null,
+        };
+
+    const saved = await runInTransaction(this.prisma, async (tx) => {
+      const updated = await this.connectionRepo.update(tx, activeRow.organizationId, activeRow.id, {
+        status: nextStatus,
+        quotaConfidence: nextConfidence,
+        rateLimitedUntil,
+        consecutiveFailures: nextFailures,
+        lastHealthCheckAt: health.checkedAt,
+        lastHealthStatus: health.healthy ? "ok" : "error",
+        lastErrorCode: health.errorCode ?? null,
+        lastErrorMessage: health.errorMessage ?? null,
+        ...(health.healthy && health.quota.supported
+          ? {
+              quotaTotalBytes: health.quota.totalBytes,
+              quotaUsedBytes: health.quota.usedBytes,
+              quotaAvailableBytes: health.quota.availableBytes,
+              quotaSyncedAt: health.quota.syncedAt,
+            }
+          : {}),
+      });
+
+      await this.auditRepo.record(tx, {
+        ...auditActor,
+        organizationId: activeRow.organizationId,
+        action: "provider.health_checked",
+        targetType: "storage_provider_connection",
+        targetId: activeRow.id,
+        metadata: {
+          providerType: activeRow.providerType,
+          healthy: health.healthy,
+          latencyMs: health.latencyMs,
+          errorCode: health.errorCode ?? null,
+          retryAfterSeconds: health.retryAfterSeconds ?? null,
+        },
+      });
+
+      return updated;
+    });
+
+    return { saved, health };
+  }
+
+  /**
+   * Background refresh entry point used by Inngest jobs (no browser session actor).
+   * Throws ProviderOperationError on rate limits / OAuth revocation so Inngest can classify
+   * RetryAfterError vs NonRetriableError accurately.
+   */
+  async systemRefreshDriveAccount(params: {
+    organizationId: string;
+    connectionId: string;
+    now?: Date | undefined;
+  }): Promise<{
+    skipped: boolean;
+    reason?: string | undefined;
+    connection?: SanitizedProviderConnection | undefined;
+  }> {
+    const row = await this.connectionRepo.findById(
+      this.prisma,
+      params.organizationId,
+      params.connectionId,
+    );
+    if (!row) {
+      return { skipped: true, reason: "CONNECTION_NOT_FOUND" };
+    }
+    if (row.providerType !== "GOOGLE_DRIVE") {
+      return { skipped: true, reason: "NOT_GOOGLE_DRIVE" };
+    }
+    if (row.status === "DISCONNECTED" || !row.credentialsEncrypted) {
+      return { skipped: true, reason: "DISCONNECTED" };
+    }
+
+    const { saved, health } = await this.runGoogleDriveHealthSync(null, row, params.now);
+    if (!health.healthy) {
+      const httpStatus =
+        health.errorCode === "RATE_LIMITED"
+          ? 429
+          : health.errorCode === "OAUTH_TOKEN_INVALID" || health.errorCode === "OAUTH_REVOKED"
+            ? 401
+            : 502;
+      throw new ProviderOperationError(
+        health.errorCode ?? "GOOGLE_DRIVE_HEALTH_FAILED",
+        httpStatus,
+        health.errorMessage ?? "Google Drive health check failed",
+        health.retryAfterSeconds,
+      );
+    }
+
+    return {
+      skipped: false,
+      connection: toSanitizedConnection(saved),
+    };
+  }
+
+  async findDriveConnectionsNeedingRefresh(
+    options: {
+      now?: Date | undefined;
+      staleThresholdMs?: number | undefined;
+      limit?: number | undefined;
+    } = {},
+  ): Promise<Array<{ id: string; organizationId: string }>> {
+    const now = options.now ?? new Date();
+    const staleBefore = new Date(now.getTime() - (options.staleThresholdMs ?? 30 * 60 * 1000));
+    const tokenExpiringBefore = new Date(now.getTime() + 10 * 60 * 1000);
+
+    return this.prisma.storageProviderConnection.findMany({
+      where: {
+        providerType: "GOOGLE_DRIVE",
+        status: { in: ["CONNECTED", "DEGRADED"] },
+        AND: [
+          {
+            OR: [{ rateLimitedUntil: null }, { rateLimitedUntil: { lte: now } }],
+          },
+          {
+            OR: [
+              { quotaSyncedAt: null },
+              { quotaSyncedAt: { lte: staleBefore } },
+              { tokenExpiresAt: { lte: tokenExpiringBefore } },
+            ],
+          },
+        ],
+      },
+      select: {
+        id: true,
+        organizationId: true,
+      },
+      take: options.limit ?? 100,
+      orderBy: { quotaSyncedAt: "asc" },
+    });
   }
 
   async checkProviderHealth(
@@ -684,7 +939,7 @@ export class ProviderConnectionService {
       PERMISSIONS.PROVIDER_UPDATE,
     );
 
-    let row = await this.connectionRepo.findById(this.prisma, context.organizationId, validId);
+    const row = await this.connectionRepo.findById(this.prisma, context.organizationId, validId);
     if (!row) {
       throw new NotFoundError("Provider connection not found");
     }
@@ -693,65 +948,7 @@ export class ProviderConnectionService {
     }
 
     if (row.providerType === "GOOGLE_DRIVE") {
-      const isExpiringSoon =
-        row.tokenExpiresAt !== null &&
-        row.tokenExpiresAt.getTime() <= Date.now() + TOKEN_REFRESH_BUFFER_MS;
-      if (isExpiringSoon) {
-        row = await this.performGoogleDriveRefresh(actor, row);
-      }
-
-      const activeRow = row;
-      const aad = connectionAad(activeRow.organizationId, activeRow.id);
-      const publicConfig = googleDrivePublicConfigSchema.parse(activeRow.publicConfig);
-      const creds = await decryptJsonCredential(
-        this.kms,
-        activeRow.credentialsEncrypted,
-        aad,
-        googleDriveCredentialsSchema,
-      );
-      const health = await this.googleAdapter.checkHealth({
-        config: publicConfig,
-        credentials: creds,
-      });
-
-      const saved = await runInTransaction(this.prisma, async (tx) => {
-        const updated = await this.connectionRepo.update(
-          tx,
-          activeRow.organizationId,
-          activeRow.id,
-          {
-            status: health.status,
-            lastHealthCheckAt: health.checkedAt,
-            lastHealthStatus: health.healthy ? "ok" : "error",
-            lastErrorCode: health.errorCode ?? null,
-            lastErrorMessage: health.errorMessage ?? null,
-            ...(health.healthy && health.quota.supported
-              ? {
-                  quotaTotalBytes: health.quota.totalBytes,
-                  quotaUsedBytes: health.quota.usedBytes,
-                  quotaAvailableBytes: health.quota.availableBytes,
-                  quotaSyncedAt: health.quota.syncedAt,
-                }
-              : {}),
-          },
-        );
-
-        await this.auditRepo.record(tx, {
-          ...auditActorFields(actor),
-          organizationId: activeRow.organizationId,
-          action: "provider.health_checked",
-          targetType: "storage_provider_connection",
-          targetId: activeRow.id,
-          metadata: {
-            providerType: activeRow.providerType,
-            healthy: health.healthy,
-            latencyMs: health.latencyMs,
-            errorCode: health.errorCode ?? null,
-          },
-        });
-
-        return updated;
-      });
+      const { saved, health } = await this.runGoogleDriveHealthSync(actor, row);
 
       return {
         connection: toSanitizedConnection(saved),
@@ -922,6 +1119,9 @@ export class ProviderConnectionService {
     const saved = await runInTransaction(this.prisma, async (tx) => {
       const updated = await this.connectionRepo.update(tx, row.organizationId, row.id, {
         status: "DISCONNECTED",
+        quotaConfidence: "UNKNOWN",
+        rateLimitedUntil: null,
+        consecutiveFailures: 0,
         credentialsEncrypted: Prisma.DbNull,
         encryptionKeyId: null,
         tokenExpiresAt: null,

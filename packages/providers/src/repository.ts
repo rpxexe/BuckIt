@@ -3,6 +3,7 @@ import type {
   ProviderConnectionStatus,
   ProviderOAuthState,
   ProviderType,
+  QuotaConfidence,
   StorageProviderConnection,
 } from "@buckit/db";
 import type { DbClient } from "@buckit/identity";
@@ -47,6 +48,7 @@ export class ProviderConnectionRepository {
       quotaUsedBytes?: bigint | null | undefined;
       quotaAvailableBytes?: bigint | null | undefined;
       quotaSyncedAt?: Date | null | undefined;
+      quotaConfidence?: QuotaConfidence | undefined;
       lastHealthCheckAt?: Date | null | undefined;
       lastHealthStatus?: string | null | undefined;
       lastErrorCode?: string | null | undefined;
@@ -72,6 +74,7 @@ export class ProviderConnectionRepository {
         quotaUsedBytes: data.quotaUsedBytes ?? null,
         quotaAvailableBytes: data.quotaAvailableBytes ?? null,
         quotaSyncedAt: data.quotaSyncedAt ?? null,
+        ...(data.quotaConfidence !== undefined ? { quotaConfidence: data.quotaConfidence } : {}),
         lastHealthCheckAt: data.lastHealthCheckAt ?? null,
         lastHealthStatus: data.lastHealthStatus ?? null,
         lastErrorCode: data.lastErrorCode ?? null,

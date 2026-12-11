@@ -12,10 +12,15 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@buckit/crypto": "workspace:*",
     "@buckit/db": "workspace:*",
     "@buckit/env": "workspace:*",
     "@buckit/health": "workspace:*",
-    "@buckit/logger": "workspace:*"
+    "@buckit/inngest-events": "workspace:*",
+    "@buckit/logger": "workspace:*",
+    "@buckit/providers": "workspace:*",
+    "@buckit/storage": "workspace:*",
+    "inngest": "^4.27.0"
   },
   "devDependencies": {
     "@buckit/config": "workspace:*",

@@ -17,8 +17,10 @@
     "@buckit/env": "workspace:*",
     "@buckit/health": "workspace:*",
     "@buckit/identity": "workspace:*",
+    "@buckit/inngest-events": "workspace:*",
     "@buckit/logger": "workspace:*",
     "@buckit/providers": "workspace:*",
+    "@buckit/storage": "workspace:*",
     "fastify": "^5.12.8",
     "zod": "^4.6.7"
   },
