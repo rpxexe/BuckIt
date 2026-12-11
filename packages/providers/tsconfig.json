@@ -1,0 +1,7 @@
+{
+  "extends": "@buckit/config/tsconfig/node",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts", "vitest.config.ts"]
+}

@@ -1,0 +1,277 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum OrganizationStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum RoleKey {
+  OWNER
+  ADMIN
+  MEMBER
+  READONLY
+}
+
+enum MembershipStatus {
+  ACTIVE
+  INVITED
+  SUSPENDED
+}
+
+enum ProjectStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum ProviderType {
+  GOOGLE_DRIVE
+  S3_COMPATIBLE
+}
+
+enum ProviderConnectionStatus {
+  PENDING_OAUTH
+  CONNECTED
+  DEGRADED
+  DISCONNECTED
+  ERROR
+}
+
+model User {
+  id            String     @id @default(uuid())
+  name          String
+  email         String     @unique
+  emailVerified Boolean    @default(false) @map("email_verified")
+  image         String?
+  status        UserStatus @default(ACTIVE)
+  createdAt     DateTime   @default(now()) @map("created_at")
+  updatedAt     DateTime   @updatedAt @map("updated_at")
+
+  sessions                  Session[]
+  accounts                  Account[]
+  memberships               Membership[]
+  createdProjects           Project[]                   @relation("ProjectCreator")
+  createdProviderConns      StorageProviderConnection[] @relation("ProviderCreator")
+  providerOAuthStates       ProviderOAuthState[]        @relation("OAuthInitiator")
+  auditEvents               AuditEvent[]                @relation("AuditActor")
+
+  @@map("users")
+}
+
+model Session {
+  id                   String   @id @default(uuid())
+  expiresAt            DateTime @map("expires_at")
+  token                String   @unique
+  ipAddress            String?  @map("ip_address")
+  userAgent            String?  @map("user_agent")
+  userId               String   @map("user_id")
+  activeOrganizationId String?  @map("active_organization_id")
+  createdAt            DateTime @default(now()) @map("created_at")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  user               User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  activeOrganization Organization? @relation("ActiveSessionOrg", fields: [activeOrganizationId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model Account {
+  id                    String    @id @default(uuid())
+  accountId             String    @map("account_id")
+  providerId            String    @map("provider_id")
+  userId                String    @map("user_id")
+  accessToken           String?   @map("access_token")
+  refreshToken          String?   @map("refresh_token")
+  idToken               String?   @map("id_token")
+  accessTokenExpiresAt  DateTime? @map("access_token_expires_at")
+  refreshTokenExpiresAt DateTime? @map("refresh_token_expires_at")
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+  @@map("accounts")
+}
+
+model Verification {
+  id         String   @id @default(uuid())
+  identifier String
+  value      String
+  expiresAt  DateTime @map("expires_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@index([identifier])
+  @@map("verifications")
+}
+
+model Organization {
+  id        String             @id @default(uuid())
+  name      String
+  slug      String             @unique
+  status    OrganizationStatus @default(ACTIVE)
+  createdAt DateTime           @default(now()) @map("created_at")
+  updatedAt DateTime           @updatedAt @map("updated_at")
+
+  memberships         Membership[]
+  projects            Project[]
+  providerConnections StorageProviderConnection[]
+  providerOAuthStates ProviderOAuthState[]
+  activeSessions      Session[]                   @relation("ActiveSessionOrg")
+  auditEvents         AuditEvent[]
+
+  @@map("organizations")
+}
+
+model Role {
+  id          String   @id @default(uuid())
+  key         RoleKey  @unique
+  name        String
+  description String
+  permissions String[]
+  rank        Int
+  isSystem    Boolean  @default(true) @map("is_system")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  memberships Membership[]
+
+  @@map("roles")
+}
+
+model Membership {
+  id             String           @id @default(uuid())
+  organizationId String           @map("organization_id")
+  userId         String           @map("user_id")
+  roleId         String           @map("role_id")
+  status         MembershipStatus @default(ACTIVE)
+  createdAt      DateTime         @default(now()) @map("created_at")
+  updatedAt      DateTime         @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role         Role         @relation(fields: [roleId], references: [id], onDelete: Restrict)
+
+  @@unique([organizationId, userId])
+  @@index([userId, status])
+  @@index([organizationId, status])
+  @@map("memberships")
+}
+
+model Project {
+  id             String        @id @default(uuid())
+  organizationId String        @map("organization_id")
+  name           String
+  slug           String
+  description    String?
+  status         ProjectStatus @default(ACTIVE)
+  createdById    String?       @map("created_by_id")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  organization        Organization                @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy           User?                       @relation("ProjectCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  providerConnections StorageProviderConnection[]
+  providerOAuthStates ProviderOAuthState[]
+
+  @@unique([organizationId, slug])
+  @@unique([id, organizationId])
+  @@index([organizationId, status])
+  @@map("projects")
+}
+
+model AuditEvent {
+  id             String   @id @default(uuid())
+  organizationId String?  @map("organization_id")
+  actorUserId    String?  @map("actor_user_id")
+  actorSessionId String?  @map("actor_session_id")
+  action         String
+  targetType     String   @map("target_type")
+  targetId       String   @map("target_id")
+  metadata       Json     @default("{}")
+  ipAddress      String?  @map("ip_address")
+  userAgent      String?  @map("user_agent")
+  requestId      String?  @map("request_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  actorUser    User?         @relation("AuditActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([actorUserId, createdAt])
+  @@index([action, createdAt])
+  @@map("audit_events")
+}
+
+model StorageProviderConnection {
+  id                   String                   @id @default(uuid())
+  organizationId       String                   @map("organization_id")
+  projectId            String?                  @map("project_id")
+  name                 String
+  providerType         ProviderType             @map("provider_type")
+  status               ProviderConnectionStatus @default(PENDING_OAUTH)
+  publicConfig         Json                     @default("{}") @map("public_config")
+  credentialsEncrypted Json?                    @map("credentials_encrypted")
+  encryptionKeyId      String?                  @map("encryption_key_id")
+  tokenExpiresAt       DateTime?                @map("token_expires_at")
+  quotaTotalBytes      BigInt?                  @map("quota_total_bytes")
+  quotaUsedBytes       BigInt?                  @map("quota_used_bytes")
+  quotaAvailableBytes  BigInt?                  @map("quota_available_bytes")
+  quotaSyncedAt        DateTime?                @map("quota_synced_at")
+  lastHealthCheckAt    DateTime?                @map("last_health_check_at")
+  lastHealthStatus     String?                  @map("last_health_status")
+  lastErrorCode        String?                  @map("last_error_code")
+  lastErrorMessage     String?                  @map("last_error_message")
+  createdById          String?                  @map("created_by_id")
+  createdAt            DateTime                 @default(now()) @map("created_at")
+  updatedAt            DateTime                 @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project      Project?     @relation(fields: [projectId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  createdBy    User?        @relation("ProviderCreator", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([id, organizationId])
+  @@unique([organizationId, name])
+  @@index([organizationId, providerType, status])
+  @@index([projectId, organizationId])
+  @@map("storage_provider_connections")
+}
+
+model ProviderOAuthState {
+  id                    String    @id @default(uuid())
+  stateHash             String    @unique @map("state_hash")
+  organizationId        String    @map("organization_id")
+  projectId             String?   @map("project_id")
+  connectionName        String    @map("connection_name")
+  codeVerifierEncrypted Json      @map("code_verifier_encrypted")
+  createdById           String    @map("created_by_id")
+  expiresAt             DateTime  @map("expires_at")
+  consumedAt            DateTime? @map("consumed_at")
+  createdAt             DateTime  @default(now()) @map("created_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project      Project?     @relation(fields: [projectId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  createdBy    User         @relation("OAuthInitiator", fields: [createdById], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, expiresAt])
+  @@map("provider_oauth_states")
+}

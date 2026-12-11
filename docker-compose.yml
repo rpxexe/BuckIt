@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: buckit-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-buckit}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-buckit_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-buckit}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - buckit_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-buckit} -d ${POSTGRES_DB:-buckit}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: buckit-redis
+    profiles: ["redis"]
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6380}:6379"
+    volumes:
+      - buckit_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  buckit_postgres_data:
+  buckit_redis_data:
