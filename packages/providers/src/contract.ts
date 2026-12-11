@@ -57,6 +57,7 @@ export interface ProviderHealthCheckResult {
   checkedAt: Date;
   errorCode?: string | undefined;
   errorMessage?: string | undefined;
+  retryAfterSeconds?: number | undefined;
   quota: ProviderQuotaResult;
 }
 

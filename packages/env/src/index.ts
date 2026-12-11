@@ -173,6 +173,16 @@ export const googleOAuthEnvSchema = z.object({
   ),
 });
 
+export const inngestEnvSchema = z.object({
+  INNGEST_APP_ID: z.preprocess(emptyToUndefined, z.string().trim().min(1).default("buckit")),
+  INNGEST_EVENT_KEY: z.preprocess(emptyToUndefined, z.string().trim().min(1).optional()),
+  INNGEST_SIGNING_KEY: z.preprocess(emptyToUndefined, z.string().trim().min(1).optional()),
+  INNGEST_BASE_URL: z.preprocess(
+    emptyToUndefined,
+    z.string().url("INNGEST_BASE_URL must be a valid URL").optional(),
+  ),
+});
+
 export const managementApiEnvSchema = baseServiceEnvSchema
   .merge(createHttpServerEnvSchema(3001))
   .merge(databaseEnvSchema)
@@ -180,6 +190,7 @@ export const managementApiEnvSchema = baseServiceEnvSchema
   .merge(authEnvSchema)
   .merge(providerEncryptionBaseSchema)
   .merge(googleOAuthEnvSchema)
+  .merge(inngestEnvSchema)
   .superRefine(validateEncryptionKeyRing);
 
 export const s3GatewayEnvSchema = baseServiceEnvSchema
@@ -190,7 +201,11 @@ export const s3GatewayEnvSchema = baseServiceEnvSchema
 export const workerEnvSchema = baseServiceEnvSchema
   .merge(createHttpServerEnvSchema(3003))
   .merge(databaseEnvSchema)
-  .merge(redisEnvSchema);
+  .merge(redisEnvSchema)
+  .merge(providerEncryptionBaseSchema)
+  .merge(googleOAuthEnvSchema)
+  .merge(inngestEnvSchema)
+  .superRefine(validateEncryptionKeyRing);
 
 export const dashboardEnvSchema = baseServiceEnvSchema
   .merge(createHttpServerEnvSchema(3000))

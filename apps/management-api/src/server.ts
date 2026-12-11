@@ -3,6 +3,7 @@ import { createPrismaClient } from "@buckit/db";
 import { managementApiEnvSchema, parseEnv } from "@buckit/env";
 import { createRuntimeDependencies } from "@buckit/health";
 import { createBuckItAuth } from "@buckit/identity";
+import { createBuckItInngestClient } from "@buckit/inngest-events";
 import { createLogger } from "@buckit/logger";
 import type { GoogleOAuthConfig } from "@buckit/providers";
 import { buildManagementApiApp } from "./app.js";
@@ -47,6 +48,12 @@ async function main(): Promise<void> {
   });
 
   const prisma = createPrismaClient(deps.pool);
+  const inngest = createBuckItInngestClient({
+    appId: env.INNGEST_APP_ID,
+    eventKey: env.INNGEST_EVENT_KEY,
+    baseUrl: env.INNGEST_BASE_URL,
+    isDev: env.NODE_ENV !== "production",
+  });
   const auth = createBuckItAuth({
     prisma,
     secret: env.AUTH_SECRET,
@@ -65,6 +72,7 @@ async function main(): Promise<void> {
     auth,
     kms,
     googleOAuthConfig,
+    inngest,
     trustedOrigins: env.TRUSTED_ORIGINS,
     onClose: async () => {
       await prisma.$disconnect();

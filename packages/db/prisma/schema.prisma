@@ -50,6 +50,88 @@ enum ProviderConnectionStatus {
   ERROR
 }
 
+enum PoolAllocationPolicy {
+  MOST_AVAILABLE
+  ROUND_ROBIN
+  PRIORITY
+}
+
+enum StoragePoolStatus {
+  ACTIVE
+  PAUSED
+}
+
+enum PoolMemberStatus {
+  ACTIVE
+  DRAINING
+  DISABLED
+}
+
+enum QuotaConfidence {
+  HIGH
+  MEDIUM
+  LOW
+  STALE
+  UNKNOWN
+}
+
+enum QuotaReservationStatus {
+  ACTIVE
+  COMMITTED
+  RELEASED
+  EXPIRED
+}
+
+enum BucketStatus {
+  ACTIVE
+  DELETING
+  DELETED
+}
+
+enum ObjectStatus {
+  ACTIVE
+  DELETED
+}
+
+enum ObjectSegmentStatus {
+  PENDING
+  UPLOADED
+  COMMITTED
+  SUPERSEDED
+  FAILED
+  ORPHANED
+}
+
+enum StoragePolicyMode {
+  PINNED_PROVIDER
+  PREFERRED_POOL
+  PREFERRED_PROVIDER_GROUP
+}
+
+enum StorageReservationStatus {
+  ACTIVE
+  COMMITTED
+  RELEASED
+  EXPIRED
+}
+
+enum UploadOperationStatus {
+  INITIATED
+  RESERVED
+  UPLOADING
+  PROVIDER_STORED
+  COMMITTING
+  COMPLETED
+  FAILED
+  RECONCILIATION_REQUIRED
+}
+
+enum IdempotencyStatus {
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+}
+
 model User {
   id            String     @id @default(uuid())
   name          String
@@ -65,6 +147,11 @@ model User {
   memberships               Membership[]
   createdProjects           Project[]                   @relation("ProjectCreator")
   createdProviderConns      StorageProviderConnection[] @relation("ProviderCreator")
+  createdStoragePools       StoragePool[]               @relation("PoolCreator")
+  createdStoragePolicies    StoragePolicy[]             @relation("PolicyCreator")
+  createdBuckets            Bucket[]                    @relation("BucketCreator")
+  createdObjects            StorageObject[]             @relation("ObjectCreator")
+  initiatedUploadOperations UploadOperation[]           @relation("UploadCreator")
   providerOAuthStates       ProviderOAuthState[]        @relation("OAuthInitiator")
   auditEvents               AuditEvent[]                @relation("AuditActor")
 
@@ -132,12 +219,23 @@ model Organization {
   createdAt DateTime           @default(now()) @map("created_at")
   updatedAt DateTime           @updatedAt @map("updated_at")
 
-  memberships         Membership[]
-  projects            Project[]
-  providerConnections StorageProviderConnection[]
-  providerOAuthStates ProviderOAuthState[]
-  activeSessions      Session[]                   @relation("ActiveSessionOrg")
-  auditEvents         AuditEvent[]
+  memberships          Membership[]
+  projects             Project[]
+  providerConnections  StorageProviderConnection[]
+  storagePools         StoragePool[]
+  storagePoolMembers   StoragePoolMember[]
+  quotaReservations    QuotaReservation[]
+  storagePolicies      StoragePolicy[]
+  storagePolicyMembers StoragePolicyMember[]
+  buckets              Bucket[]
+  objects              StorageObject[]
+  objectSegments       ObjectSegment[]
+  storageReservations  StorageReservation[]
+  uploadOperations     UploadOperation[]
+  idempotencyRecords   IdempotencyRecord[]
+  providerOAuthStates  ProviderOAuthState[]
+  activeSessions       Session[]                   @relation("ActiveSessionOrg")
+  auditEvents          AuditEvent[]
 
   @@map("organizations")
 }
@@ -191,6 +289,9 @@ model Project {
   organization        Organization                @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   createdBy           User?                       @relation("ProjectCreator", fields: [createdById], references: [id], onDelete: SetNull)
   providerConnections StorageProviderConnection[]
+  storagePools        StoragePool[]
+  storagePolicies     StoragePolicy[]
+  buckets             Bucket[]
   providerOAuthStates ProviderOAuthState[]
 
   @@unique([organizationId, slug])
@@ -237,6 +338,10 @@ model StorageProviderConnection {
   quotaUsedBytes       BigInt?                  @map("quota_used_bytes")
   quotaAvailableBytes  BigInt?                  @map("quota_available_bytes")
   quotaSyncedAt        DateTime?                @map("quota_synced_at")
+  quotaConfidence      QuotaConfidence          @default(UNKNOWN) @map("quota_confidence")
+  reservedBytes        BigInt                   @default(0) @map("reserved_bytes")
+  rateLimitedUntil     DateTime?                @map("rate_limited_until")
+  consecutiveFailures  Int                      @default(0) @map("consecutive_failures")
   lastHealthCheckAt    DateTime?                @map("last_health_check_at")
   lastHealthStatus     String?                  @map("last_health_status")
   lastErrorCode        String?                  @map("last_error_code")
@@ -245,9 +350,15 @@ model StorageProviderConnection {
   createdAt            DateTime                 @default(now()) @map("created_at")
   updatedAt            DateTime                 @updatedAt @map("updated_at")
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  project      Project?     @relation(fields: [projectId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  createdBy    User?        @relation("ProviderCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  organization      Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project           Project?            @relation(fields: [projectId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  createdBy         User?               @relation("ProviderCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  poolMemberships     StoragePoolMember[]
+  quotaReservations   QuotaReservation[]
+  pinnedPolicies      StoragePolicy[]       @relation("PinnedPolicyProvider")
+  policyMemberships   StoragePolicyMember[]
+  objectSegments      ObjectSegment[]
+  storageReservations StorageReservation[]
 
   @@unique([id, organizationId])
   @@unique([organizationId, name])
@@ -274,4 +385,313 @@ model ProviderOAuthState {
 
   @@index([organizationId, expiresAt])
   @@map("provider_oauth_states")
+}
+
+model StoragePool {
+  id                     String               @id @default(uuid())
+  organizationId         String               @map("organization_id")
+  projectId              String?              @map("project_id")
+  name                   String
+  allocationPolicy       PoolAllocationPolicy @default(MOST_AVAILABLE) @map("allocation_policy")
+  status                 StoragePoolStatus    @default(ACTIVE)
+  quotaStaleAfterSeconds Int                  @default(3600) @map("quota_stale_after_seconds")
+  minFreeReserveBytes    BigInt               @default(0) @map("min_free_reserve_bytes")
+  roundRobinCursor       Int                  @default(0) @map("round_robin_cursor")
+  createdById            String?              @map("created_by_id")
+  createdAt              DateTime             @default(now()) @map("created_at")
+  updatedAt              DateTime             @updatedAt @map("updated_at")
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project      Project?            @relation(fields: [projectId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  createdBy    User?               @relation("PoolCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  members         StoragePoolMember[]
+  reservations    QuotaReservation[]
+  storagePolicies StoragePolicy[]     @relation("PreferredPolicyPool")
+  storageResvs    StorageReservation[]
+
+  @@unique([id, organizationId])
+  @@unique([organizationId, name])
+  @@index([organizationId, status])
+  @@index([projectId, organizationId])
+  @@map("storage_pools")
+}
+
+model StoragePoolMember {
+  id                   String           @id @default(uuid())
+  organizationId       String           @map("organization_id")
+  poolId               String           @map("pool_id")
+  providerConnectionId String           @map("provider_connection_id")
+  priority             Int              @default(100)
+  weight               Int              @default(1)
+  status               PoolMemberStatus @default(ACTIVE)
+  lastAllocatedAt      DateTime?        @map("last_allocated_at")
+  createdAt            DateTime         @default(now()) @map("created_at")
+  updatedAt            DateTime         @updatedAt @map("updated_at")
+
+  organization       Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  pool               StoragePool               @relation(fields: [poolId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  providerConnection StorageProviderConnection @relation(fields: [providerConnectionId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@unique([poolId, providerConnectionId])
+  @@index([poolId, status, priority])
+  @@index([organizationId, providerConnectionId])
+  @@map("storage_pool_members")
+}
+
+model QuotaReservation {
+  id                   String                 @id @default(uuid())
+  organizationId       String                 @map("organization_id")
+  poolId               String                 @map("pool_id")
+  providerConnectionId String                 @map("provider_connection_id")
+  reservedBytes        BigInt                 @map("reserved_bytes")
+  status               QuotaReservationStatus @default(ACTIVE)
+  purpose              String                 @default("allocation")
+  expiresAt            DateTime               @map("expires_at")
+  releasedAt           DateTime?              @map("released_at")
+  createdAt            DateTime               @default(now()) @map("created_at")
+
+  organization       Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  pool               StoragePool               @relation(fields: [poolId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  providerConnection StorageProviderConnection @relation(fields: [providerConnectionId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@index([providerConnectionId, status, expiresAt])
+  @@index([organizationId, poolId, status])
+  @@index([status, expiresAt])
+  @@map("quota_reservations")
+}
+
+model StoragePolicy {
+  id                         String               @id @default(uuid())
+  organizationId             String               @map("organization_id")
+  projectId                  String?              @map("project_id")
+  name                       String
+  description                String?
+  isDefault                  Boolean              @default(false) @map("is_default")
+  mode                       StoragePolicyMode
+  allocationPolicy           PoolAllocationPolicy @default(MOST_AVAILABLE) @map("allocation_policy")
+  pinnedProviderConnectionId String?              @map("pinned_provider_connection_id")
+  preferredPoolId            String?              @map("preferred_pool_id")
+  quotaStaleAfterSeconds     Int                  @default(3600) @map("quota_stale_after_seconds")
+  minFreeReserveBytes        BigInt               @default(0) @map("min_free_reserve_bytes")
+  allowStaleQuota            Boolean              @default(false) @map("allow_stale_quota")
+  roundRobinCursor           Int                  @default(0) @map("round_robin_cursor")
+  createdById                String?              @map("created_by_id")
+  createdAt                  DateTime             @default(now()) @map("created_at")
+  updatedAt                  DateTime             @updatedAt @map("updated_at")
+
+  organization             Organization               @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project                  Project?                   @relation(fields: [projectId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  createdBy                User?                      @relation("PolicyCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  pinnedProviderConnection StorageProviderConnection? @relation("PinnedPolicyProvider", fields: [pinnedProviderConnectionId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  preferredPool            StoragePool?               @relation("PreferredPolicyPool", fields: [preferredPoolId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  members                  StoragePolicyMember[]
+  defaultForBuckets        Bucket[]                   @relation("BucketDefaultPolicy")
+  uploadOperations         UploadOperation[]
+  storageReservations      StorageReservation[]
+
+  @@unique([id, organizationId])
+  @@unique([organizationId, name])
+  @@index([organizationId, mode])
+  @@index([projectId, organizationId])
+  @@map("storage_policies")
+}
+
+model StoragePolicyMember {
+  id                   String           @id @default(uuid())
+  organizationId       String           @map("organization_id")
+  storagePolicyId      String           @map("storage_policy_id")
+  providerConnectionId String           @map("provider_connection_id")
+  priority             Int              @default(100)
+  weight               Int              @default(1)
+  isPreferred          Boolean          @default(true) @map("is_preferred")
+  status               PoolMemberStatus @default(ACTIVE)
+  lastAllocatedAt      DateTime?        @map("last_allocated_at")
+  createdAt            DateTime         @default(now()) @map("created_at")
+  updatedAt            DateTime         @updatedAt @map("updated_at")
+
+  organization       Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  storagePolicy      StoragePolicy             @relation(fields: [storagePolicyId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  providerConnection StorageProviderConnection @relation(fields: [providerConnectionId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@unique([storagePolicyId, providerConnectionId])
+  @@index([storagePolicyId, status, isPreferred, priority])
+  @@index([organizationId, providerConnectionId])
+  @@map("storage_policy_members")
+}
+
+model Bucket {
+  id                     String       @id @default(uuid())
+  organizationId         String       @map("organization_id")
+  projectId              String       @map("project_id")
+  name                   String
+  defaultStoragePolicyId String?      @map("default_storage_policy_id")
+  status                 BucketStatus @default(ACTIVE)
+  createdById            String?      @map("created_by_id")
+  createdAt              DateTime     @default(now()) @map("created_at")
+  updatedAt              DateTime     @updatedAt @map("updated_at")
+
+  organization         Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project              Project              @relation(fields: [projectId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  defaultStoragePolicy StoragePolicy?       @relation("BucketDefaultPolicy", fields: [defaultStoragePolicyId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  createdBy            User?                @relation("BucketCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  objects              StorageObject[]
+  objectSegments       ObjectSegment[]
+  uploadOperations     UploadOperation[]
+  storageReservations  StorageReservation[]
+
+  @@unique([id, organizationId])
+  @@unique([organizationId, name])
+  @@index([organizationId, status])
+  @@index([projectId, organizationId])
+  @@map("buckets")
+}
+
+model StorageObject {
+  id                        String       @id @default(uuid())
+  organizationId            String       @map("organization_id")
+  bucketId                  String       @map("bucket_id")
+  key                       String
+  currentVersion            BigInt       @default(1) @map("current_version")
+  sizeBytes                 BigInt       @map("size_bytes")
+  contentType               String       @default("application/octet-stream") @map("content_type")
+  etag                      String?
+  checksumSha256            String?      @map("checksum_sha256")
+  metadata                  Json         @default("{}")
+  status                    ObjectStatus @default(ACTIVE)
+  latestUploadOperationId   String?      @map("latest_upload_operation_id")
+  createdById               String?      @map("created_by_id")
+  createdAt                 DateTime     @default(now()) @map("created_at")
+  updatedAt                 DateTime     @updatedAt @map("updated_at")
+
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bucket         Bucket          @relation(fields: [bucketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  createdBy      User?           @relation("ObjectCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  segments       ObjectSegment[]
+
+  @@unique([id, organizationId])
+  @@unique([bucketId, key])
+  @@index([organizationId, bucketId, status])
+  @@map("objects")
+}
+
+model UploadOperation {
+  id                String                @id @default(uuid())
+  organizationId    String                @map("organization_id")
+  bucketId          String                @map("bucket_id")
+  key               String
+  storagePolicyId   String?               @map("storage_policy_id")
+  expectedBytes     BigInt                @map("expected_bytes")
+  actualBytes       BigInt?               @map("actual_bytes")
+  contentType       String                @default("application/octet-stream") @map("content_type")
+  metadata          Json                  @default("{}")
+  expectedVersion   BigInt?               @map("expected_version")
+  ifNoneMatch       Boolean               @default(false) @map("if_none_match")
+  targetVersion     BigInt?               @map("target_version")
+  status            UploadOperationStatus @default(INITIATED)
+  failureCode       String?               @map("failure_code")
+  failureMessage    String?               @map("failure_message")
+  idempotencyKey    String?               @map("idempotency_key")
+  createdById       String?               @map("created_by_id")
+  completedAt       DateTime?             @map("completed_at")
+  createdAt         DateTime              @default(now()) @map("created_at")
+  updatedAt         DateTime              @updatedAt @map("updated_at")
+
+  organization        Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bucket              Bucket               @relation(fields: [bucketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  storagePolicy       StoragePolicy?       @relation(fields: [storagePolicyId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  createdBy           User?                @relation("UploadCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  segments            ObjectSegment[]
+  storageReservations StorageReservation[]
+
+  @@unique([id, organizationId])
+  @@index([organizationId, bucketId, key, status])
+  @@index([status, updatedAt])
+  @@map("upload_operations")
+}
+
+model ObjectSegment {
+  id                   String              @id @default(uuid())
+  organizationId       String              @map("organization_id")
+  bucketId             String              @map("bucket_id")
+  objectId             String?             @map("object_id")
+  uploadOperationId    String              @map("upload_operation_id")
+  storageReservationId String?             @map("storage_reservation_id")
+  providerConnectionId String              @map("provider_connection_id")
+  segmentIndex         Int                 @default(0) @map("segment_index")
+  byteOffset           BigInt              @default(0) @map("byte_offset")
+  sizeBytes            BigInt              @map("size_bytes")
+  remoteObjectKey      String?             @map("remote_object_key")
+  remoteFileId         String?             @map("remote_file_id")
+  remoteEtag           String?             @map("remote_etag")
+  checksumSha256       String?             @map("checksum_sha256")
+  version              BigInt?
+  isCurrent            Boolean             @default(false) @map("is_current")
+  status               ObjectSegmentStatus @default(PENDING)
+  supersededAt         DateTime?           @map("superseded_at")
+  createdAt            DateTime            @default(now()) @map("created_at")
+  updatedAt            DateTime            @updatedAt @map("updated_at")
+
+  organization       Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bucket             Bucket                    @relation(fields: [bucketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  object             StorageObject?            @relation(fields: [objectId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  uploadOperation    UploadOperation           @relation(fields: [uploadOperationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  storageReservation StorageReservation?       @relation(fields: [storageReservationId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  providerConnection StorageProviderConnection @relation(fields: [providerConnectionId, organizationId], references: [id, organizationId], onDelete: Restrict)
+
+  @@unique([uploadOperationId, segmentIndex])
+  @@index([objectId, version, isCurrent])
+  @@index([organizationId, providerConnectionId, status])
+  @@map("object_segments")
+}
+
+model StorageReservation {
+  id                   String                   @id @default(uuid())
+  organizationId       String                   @map("organization_id")
+  bucketId             String                   @map("bucket_id")
+  uploadOperationId    String                   @map("upload_operation_id")
+  storagePolicyId      String?                  @map("storage_policy_id")
+  poolId               String?                  @map("pool_id")
+  providerConnectionId String                   @map("provider_connection_id")
+  reservedBytes        BigInt                   @map("reserved_bytes")
+  status               StorageReservationStatus @default(ACTIVE)
+  expiresAt            DateTime                 @map("expires_at")
+  committedAt          DateTime?                @map("committed_at")
+  releasedAt           DateTime?                @map("released_at")
+  createdAt            DateTime                 @default(now()) @map("created_at")
+
+  organization       Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bucket             Bucket                    @relation(fields: [bucketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  uploadOperation    UploadOperation           @relation(fields: [uploadOperationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  storagePolicy      StoragePolicy?            @relation(fields: [storagePolicyId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  pool               StoragePool?              @relation(fields: [poolId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  providerConnection StorageProviderConnection @relation(fields: [providerConnectionId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  segments           ObjectSegment[]
+
+  @@unique([id, organizationId])
+  @@index([providerConnectionId, status, expiresAt])
+  @@index([uploadOperationId, status])
+  @@index([status, expiresAt])
+  @@map("storage_reservations")
+}
+
+model IdempotencyRecord {
+  id                 String            @id @default(uuid())
+  organizationId     String            @map("organization_id")
+  operationType      String            @map("operation_type")
+  scopeKey           String            @map("scope_key")
+  idempotencyKey     String            @map("idempotency_key")
+  requestHash        String            @map("request_hash")
+  status             IdempotencyStatus @default(IN_PROGRESS)
+  responseStatusCode Int?              @map("response_status_code")
+  responseBody       Json?             @map("response_body")
+  uploadOperationId  String?           @map("upload_operation_id")
+  expiresAt          DateTime          @map("expires_at")
+  createdAt          DateTime          @default(now()) @map("created_at")
+  updatedAt          DateTime          @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, operationType, scopeKey, idempotencyKey])
+  @@index([expiresAt])
+  @@map("idempotency_records")
 }

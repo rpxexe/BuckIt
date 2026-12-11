@@ -2,7 +2,7 @@
 
 Multi-tenant S3-compatible storage SaaS monorepo.
 
-> **Current status:** Phase 3 (Storage provider contract, capability model, envelope encryption at rest with key rotation, Google Drive OAuth PKCE connect/callback/refresh/disconnect, generic S3-compatible provider config, health checks, and quota retrieval). S3 object operations are deferred to Phase 4+.
+> **Current status:** Phase 5 (Buckets, objects, object segments, storage policies with provider pinning, preferred provider groups, `MOST_AVAILABLE` / `ROUND_ROBIN` / `PRIORITY`, transactional `StorageReservation`s, explicit `UploadOperation` state machine `INITIATED` → `RESERVED` → `UPLOADING` → `PROVIDER_STORED` → `COMMITTING` → `COMPLETED` / `FAILED` / `RECONCILIATION_REQUIRED`, safe overwrites, and idempotency records). Pooled personal Google Drive accounts do **not** guarantee commercial storage capacity. Streaming S3 gateway & SigV4 data-plane operations are deferred to Phase 6+.
 
 ## Architecture & Workspace Layout
 
@@ -21,10 +21,14 @@ buckit/
 │   ├── db/               # PostgreSQL pool, Prisma 7 client/migrations, system roles & seed
 │   ├── health/           # Shared /healthz, /readyz, optional Redis probe, and HTTP server helpers
 │   ├── identity/         # better-auth integration, repositories, RBAC, tenant services & audits
-│   └── providers/        # Storage provider contract, Google Drive OAuth, S3-compatible & health/quota
+│   ├── inngest-events/   # Typed Inngest event definitions and client factory
+│   ├── providers/        # Storage provider contract, Drive pools/quotas, OAuth & health checks
+│   └── storage/          # Buckets, objects, placement policies, reservations, upload state & idempotency
 ├── docs/
 │   ├── auth-and-tenancy.md
+│   ├── drive-pools-and-quotas.md
 │   ├── key-management.md
+│   ├── placement-and-upload-state-machine.md
 │   └── provider-compatibility.md
 └── docker-compose.yml    # Local PostgreSQL 16 and optional Redis 7
 ```
@@ -147,6 +151,12 @@ Every service exposes:
 - `/api/auth/*` (`better-auth` email/password sign-up, sign-in, sign-out, session)
 - `/api/v1/me`, `/api/v1/sessions`, `/api/v1/orgs`, `/api/v1/orgs/:orgId/members`, `/api/v1/orgs/:orgId/projects`, `/api/v1/orgs/:orgId/audit-events`
 - `/api/v1/providers/capabilities`, `/api/v1/orgs/:orgId/providers`, `/api/v1/orgs/:orgId/providers/s3`, `/api/v1/orgs/:orgId/providers/google-drive/oauth/start`, `/api/v1/orgs/:orgId/providers/google-drive/oauth/callback` (`GET /api/v1/providers/google-drive/oauth/callback`), `/api/v1/orgs/:orgId/providers/:providerId/{health-check,refresh-token,rotate-key}` (`DELETE` to disconnect)
+- `/api/v1/orgs/:orgId/pools`, `/api/v1/orgs/:orgId/pools/:poolId`, `/api/v1/orgs/:orgId/pools/:poolId/members`, `/api/v1/orgs/:orgId/pools/:poolId/refresh` (`sync` or `async` via Inngest), `/api/v1/orgs/:orgId/pools/:poolId/allocate`, `/api/v1/orgs/:orgId/pools/:poolId/reservations/:reservationId/release`
+- `/api/v1/orgs/:orgId/storage-policies` (pinning, preferred pools, preferred provider groups), `/api/v1/orgs/:orgId/buckets`, `/api/v1/orgs/:orgId/buckets/:bucketId/objects`, `/api/v1/orgs/:orgId/buckets/:bucketId/object`, `/api/v1/orgs/:orgId/buckets/:bucketId/uploads` (`Idempotency-Key` + `reserve`/`uploading`/`provider-stored`/`commit`/`rollback`/`reconcile`)
+
+`worker` additionally exposes:
+
+- `GET/POST/PUT /api/inngest` — Inngest v4 handler for scheduled Drive quota refresh (`*/15 * * * *`), retryable single-account checks (`RetryAfterError` on HTTP 429, `NonRetriableError` on revoked OAuth), and expired reservation cleanup (`*/5 * * * *`).
 
 Verify operational endpoints in PowerShell:
 

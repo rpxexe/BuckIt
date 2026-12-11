@@ -43,6 +43,13 @@ describe.skipIf(!testDatabaseUrl)("management-api PostgreSQL + better-auth integ
     headBucket: vi.fn().mockResolvedValue(undefined),
   };
 
+  const getDriveAboutMock = vi.fn().mockResolvedValue({
+    emailAddress: "it-drive@test.local",
+    permissionId: "perm-it-1",
+    quotaLimitBytes: 53687091200n,
+    quotaUsageBytes: 1073741824n,
+  });
+
   const googleTransport: GoogleDriveTransport = {
     buildAuthorizationUrl: ({ state }) =>
       `https://accounts.google.com/o/oauth2/v2/auth?state=${encodeURIComponent(state)}`,
@@ -59,12 +66,7 @@ describe.skipIf(!testDatabaseUrl)("management-api PostgreSQL + better-auth integ
       expiresAt: new Date(Date.now() + 7200_000),
     }),
     revokeToken: vi.fn().mockResolvedValue(undefined),
-    getDriveAbout: vi.fn().mockResolvedValue({
-      emailAddress: "it-drive@test.local",
-      permissionId: "perm-it-1",
-      quotaLimitBytes: 53687091200n,
-      quotaUsageBytes: 1073741824n,
-    }),
+    getDriveAbout: getDriveAboutMock,
   };
 
   const auth = createBuckItAuth({
@@ -345,5 +347,454 @@ describe.skipIf(!testDatabaseUrl)("management-api PostgreSQL + better-auth integ
     expect(disconnectRes.json()).toMatchObject({
       provider: { status: "DISCONNECTED" },
     });
-  });
+
+    // 8. Phase 4 multi-account Google Drive pool, policies, sync refresh & concurrent FOR UPDATE allocation
+    const connectPoolDrive = async (
+      label: string,
+      email: string,
+      permissionId: string,
+      quotaLimitBytes: bigint,
+      quotaUsageBytes: bigint,
+    ): Promise<string> => {
+      getDriveAboutMock.mockResolvedValueOnce({
+        emailAddress: email,
+        permissionId,
+        quotaLimitBytes,
+        quotaUsageBytes,
+      });
+
+      const startRes = await app.inject({
+        method: "POST",
+        url: `/api/v1/orgs/${orgAId}/providers/google-drive/oauth/start`,
+        headers: { cookie: aliceCookie2 },
+        payload: { name: `${label}-${suffix}` },
+      });
+      expect(startRes.statusCode).toBe(201);
+      const url = startRes.json<{ authorizationUrl: string }>().authorizationUrl;
+      const state = new URL(url).searchParams.get("state")!;
+
+      const cbRes = await app.inject({
+        method: "GET",
+        url: `/api/v1/providers/google-drive/oauth/callback?code=${encodeURIComponent(label)}&state=${encodeURIComponent(state)}`,
+        headers: { cookie: aliceCookie2 },
+      });
+      expect(cbRes.statusCode).toBe(200);
+      return cbRes.json<{ provider: { id: string } }>().provider.id;
+    };
+
+    const drive1Id = await connectPoolDrive(
+      "PoolDrive1",
+      "pool-drive-1@test.local",
+      `perm-pool-1-${suffix}`,
+      2000n,
+      1000n, // 1000 available
+    );
+    const drive2Id = await connectPoolDrive(
+      "PoolDrive2",
+      "pool-drive-2@test.local",
+      `perm-pool-2-${suffix}`,
+      4000n,
+      500n, // 3500 available
+    );
+
+    const createPoolRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/pools`,
+      headers: { cookie: aliceCookie2 },
+      payload: {
+        name: `Drive Pool ${suffix}`,
+        allocationPolicy: "MOST_AVAILABLE",
+        minFreeReserveBytes: 0,
+        members: [
+          { providerConnectionId: drive1Id, priority: 1 },
+          { providerConnectionId: drive2Id, priority: 2 },
+        ],
+      },
+    });
+    expect(createPoolRes.statusCode).toBe(201);
+    const createdPool = createPoolRes.json<{
+      pool: {
+        id: string;
+        summary: {
+          estimatedUsableBytes: string;
+          isCapacityGuaranteed: boolean;
+          disclaimer: string;
+        };
+        members: Array<{ providerConnectionId: string }>;
+      };
+    }>().pool;
+    expect(createdPool.summary.estimatedUsableBytes).toBe("4500");
+    expect(createdPool.summary.isCapacityGuaranteed).toBe(false);
+    expect(createdPool.summary.disclaimer.toLowerCase()).toContain(
+      "do not guarantee commercial storage",
+    );
+    expect(createdPool.members).toHaveLength(2);
+
+    // MOST_AVAILABLE picks drive2 (3500 free -> 2500 free)
+    const allocMostAvail = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/pools/${createdPool.id}/allocate`,
+      headers: { cookie: aliceCookie2 },
+      payload: { requiredBytes: 1000, purpose: "it-most-avail" },
+    });
+    expect(allocMostAvail.statusCode).toBe(201);
+    expect(allocMostAvail.json()).toMatchObject({
+      policyApplied: "MOST_AVAILABLE",
+      isCapacityGuaranteed: false,
+      selectedConnection: { id: drive2Id },
+    });
+
+    // Switch to PRIORITY -> priority 1 (drive1, 1000 free) wins over priority 2 (drive2, 2500 free)
+    const patchPriority = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/orgs/${orgAId}/pools/${createdPool.id}`,
+      headers: { cookie: aliceCookie2 },
+      payload: { allocationPolicy: "PRIORITY" },
+    });
+    expect(patchPriority.statusCode).toBe(200);
+
+    const allocPriority = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/pools/${createdPool.id}/allocate`,
+      headers: { cookie: aliceCookie2 },
+      payload: { requiredBytes: 400, purpose: "it-priority" },
+    });
+    expect(allocPriority.statusCode).toBe(201);
+    expect(allocPriority.json()).toMatchObject({
+      policyApplied: "PRIORITY",
+      selectedConnection: { id: drive1Id },
+    });
+
+    // Concurrent PostgreSQL FOR UPDATE race:
+    // drive1 has 600 remaining, drive2 has 2500 remaining.
+    // Two parallel requests for 1600 bytes -> exactly ONE succeeds (201), ONE fails (409).
+    const [raceA, raceB] = await Promise.all([
+      app.inject({
+        method: "POST",
+        url: `/api/v1/orgs/${orgAId}/pools/${createdPool.id}/allocate`,
+        headers: { cookie: aliceCookie2 },
+        payload: { requiredBytes: 1600, purpose: "race-a" },
+      }),
+      app.inject({
+        method: "POST",
+        url: `/api/v1/orgs/${orgAId}/pools/${createdPool.id}/allocate`,
+        headers: { cookie: aliceCookie2 },
+        payload: { requiredBytes: 1600, purpose: "race-b" },
+      }),
+    ]);
+
+    const raceStatuses = [raceA.statusCode, raceB.statusCode].sort();
+    expect(raceStatuses).toEqual([201, 409]);
+
+    const winnerRes = raceA.statusCode === 201 ? raceA : raceB;
+    const winnerReservationId = winnerRes.json<{ reservation: { id: string } }>().reservation.id;
+
+    // Release the reservation and verify 1600 can be allocated again
+    const releaseRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/pools/${createdPool.id}/reservations/${winnerReservationId}/release`,
+      headers: { cookie: aliceCookie2 },
+    });
+    expect(releaseRes.statusCode).toBe(200);
+    expect(releaseRes.json()).toMatchObject({
+      reservation: { id: winnerReservationId, status: "RELEASED" },
+    });
+
+    const retryAlloc = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/pools/${createdPool.id}/allocate`,
+      headers: { cookie: aliceCookie2 },
+      payload: { requiredBytes: 1600, purpose: "after-release" },
+    });
+    expect(retryAlloc.statusCode).toBe(201);
+
+    // Sync refresh across pool members + cross-org pool isolation
+    const syncRefreshRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/pools/${createdPool.id}/refresh`,
+      headers: { cookie: aliceCookie2 },
+      payload: { mode: "sync" },
+    });
+    expect(syncRefreshRes.statusCode).toBe(200);
+    expect(syncRefreshRes.json()).toMatchObject({
+      mode: "sync",
+      results: [
+        { connectionId: drive1Id, healthy: true },
+        { connectionId: drive2Id, healthy: true },
+      ],
+    });
+
+    const bobPoolRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgAId}/pools/${createdPool.id}`,
+      headers: { cookie: bobCookie },
+    });
+    expect(bobPoolRes.statusCode).toBe(403);
+
+    // 9. Phase 5 storage policies, buckets, idempotency, safe overwrite, rollback, and concurrent FOR UPDATE placement
+    const drive3Id = await connectPoolDrive(
+      "StorageDrive3",
+      "storage-drive-3@test.local",
+      `perm-storage-3-${suffix}`,
+      5000n,
+      1000n, // 4000 available
+    );
+    const s3Id = aliceS3Res.json<{ provider: { id: string } }>().provider.id;
+
+    // 9a. Create PREFERRED_PROVIDER_GROUP policy preferring drive3 over S3 fallback, plus a PINNED_PROVIDER policy
+    const groupPolicyRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/storage-policies`,
+      headers: { cookie: aliceCookie2 },
+      payload: {
+        name: `GroupPolicy-${suffix}`,
+        mode: "PREFERRED_PROVIDER_GROUP",
+        allocationPolicy: "PRIORITY",
+        members: [
+          { providerConnectionId: drive3Id, priority: 1, isPreferred: true },
+          { providerConnectionId: s3Id, priority: 2, isPreferred: false },
+        ],
+      },
+    });
+    expect(groupPolicyRes.statusCode).toBe(201);
+    const groupPolicyId = groupPolicyRes.json<{ policy: { id: string } }>().policy.id;
+
+    const pinnedPolicyRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/storage-policies`,
+      headers: { cookie: aliceCookie2 },
+      payload: {
+        name: `PinnedDrive3-${suffix}`,
+        mode: "PINNED_PROVIDER",
+        pinnedProviderConnectionId: drive3Id,
+      },
+    });
+    expect(pinnedPolicyRes.statusCode).toBe(201);
+    const pinnedPolicyId = pinnedPolicyRes.json<{ policy: { id: string } }>().policy.id;
+
+    // 9b. Create Org A project & create a unique bucket
+    const createProjectRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/projects`,
+      headers: { cookie: aliceCookie2 },
+      payload: { name: `Phase5 Project ${suffix}`, slug: `p5-${suffix}` },
+    });
+    expect(createProjectRes.statusCode).toBe(201);
+    const projectId = createProjectRes.json<{ project: { id: string } }>().project.id;
+
+    const bucketName = `it-assets-${suffix}`;
+    const createBucketRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets`,
+      headers: { cookie: aliceCookie2 },
+      payload: {
+        name: bucketName,
+        projectId,
+        defaultStoragePolicyId: groupPolicyId,
+      },
+    });
+    expect(createBucketRes.statusCode).toBe(201);
+    const bucketId = createBucketRes.json<{ bucket: { id: string } }>().bucket.id;
+
+    // Duplicate bucket name in same org -> 409
+    const dupBucketRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets`,
+      headers: { cookie: aliceCookie2 },
+      payload: { name: bucketName, projectId },
+    });
+    expect(dupBucketRes.statusCode).toBe(409);
+
+    // 9c. Upload v1 with Idempotency-Key: INITIATED -> RESERVED -> UPLOADING -> PROVIDER_STORED -> COMPLETED
+    const initV1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads`,
+      headers: { cookie: aliceCookie2, "idempotency-key": `init-v1-${suffix}` },
+      payload: {
+        key: "configs/app.json",
+        expectedBytes: 1000,
+        contentType: "application/json",
+      },
+    });
+    expect(initV1.statusCode).toBe(201);
+    const uploadV1Id = initV1.json<{ upload: { id: string } }>().upload.id;
+
+    const initV1Replay = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads`,
+      headers: { cookie: aliceCookie2, "idempotency-key": `init-v1-${suffix}` },
+      payload: {
+        key: "configs/app.json",
+        expectedBytes: 1000,
+        contentType: "application/json",
+      },
+    });
+    expect(initV1Replay.statusCode).toBe(200);
+    expect(initV1Replay.json()).toMatchObject({ replayed: true, upload: { id: uploadV1Id } });
+
+    const initV1Mismatch = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads`,
+      headers: { cookie: aliceCookie2, "idempotency-key": `init-v1-${suffix}` },
+      payload: {
+        key: "configs/app.json",
+        expectedBytes: 9999,
+        contentType: "application/json",
+      },
+    });
+    expect(initV1Mismatch.statusCode).toBe(409);
+
+    const reserveV1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${uploadV1Id}/reserve`,
+      headers: { cookie: aliceCookie2 },
+      payload: {},
+    });
+    expect(reserveV1.statusCode).toBe(200);
+    expect(reserveV1.json()).toMatchObject({
+      upload: { status: "RESERVED" },
+      selectedConnection: { id: drive3Id },
+    });
+
+    const uploadingV1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${uploadV1Id}/uploading`,
+      headers: { cookie: aliceCookie2 },
+    });
+    expect(uploadingV1.statusCode).toBe(200);
+    expect(uploadingV1.json()).toMatchObject({ upload: { status: "UPLOADING" } });
+
+    const storedV1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${uploadV1Id}/provider-stored`,
+      headers: { cookie: aliceCookie2 },
+      payload: { remoteFileId: "it-drive-v1", remoteEtag: '"v1"', actualBytes: 1000 },
+    });
+    expect(storedV1.statusCode).toBe(200);
+    expect(storedV1.json()).toMatchObject({ upload: { status: "PROVIDER_STORED" } });
+
+    const commitV1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${uploadV1Id}/commit`,
+      headers: { cookie: aliceCookie2, "idempotency-key": `commit-v1-${suffix}` },
+      payload: { actualBytes: 1000 },
+    });
+    expect(commitV1.statusCode).toBe(200);
+    expect(commitV1.json()).toMatchObject({
+      upload: { status: "COMPLETED", targetVersion: "1" },
+      object: { currentVersion: "1", sizeBytes: "1000" },
+    });
+
+    // 9d. In-flight overwrite reaching PROVIDER_STORED then rolled back without remote cleanup -> RECONCILIATION_REQUIRED, v1 preserved
+    const overwriteAbort = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/reserve`,
+      headers: { cookie: aliceCookie2 },
+      payload: { key: "configs/app.json", expectedBytes: 500, storagePolicyId: pinnedPolicyId },
+    });
+    expect(overwriteAbort.statusCode).toBe(201);
+    const abortId = overwriteAbort.json<{ upload: { id: string } }>().upload.id;
+    await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${abortId}/uploading`,
+      headers: { cookie: aliceCookie2 },
+    });
+    await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${abortId}/provider-stored`,
+      headers: { cookie: aliceCookie2 },
+      payload: { remoteFileId: "it-orphan-v2" },
+    });
+    const rollbackRecon = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${abortId}/rollback`,
+      headers: { cookie: aliceCookie2 },
+      payload: { reasonCode: "CHECKSUM_MISMATCH", remoteCleanedUp: false },
+    });
+    expect(rollbackRecon.statusCode).toBe(200);
+    expect(rollbackRecon.json()).toMatchObject({ upload: { status: "RECONCILIATION_REQUIRED" } });
+
+    // Confirm remote cleanup -> FAILED and v1 still active
+    const reconcileClean = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${abortId}/reconcile`,
+      headers: { cookie: aliceCookie2 },
+      payload: { resolution: "CLEANUP_CONFIRMED" },
+    });
+    expect(reconcileClean.statusCode).toBe(200);
+    expect(reconcileClean.json()).toMatchObject({ upload: { status: "FAILED" } });
+
+    const objCheckV1 = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/object?key=${encodeURIComponent("configs/app.json")}`,
+      headers: { cookie: aliceCookie2 },
+    });
+    expect(objCheckV1.statusCode).toBe(200);
+    expect(objCheckV1.json()).toMatchObject({
+      object: { currentVersion: "1", sizeBytes: "1000" },
+    });
+
+    // 9e. Safe overwrite commit -> version 2
+    const overwriteV2 = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/reserve`,
+      headers: { cookie: aliceCookie2 },
+      payload: {
+        key: "configs/app.json",
+        expectedBytes: 2000,
+        expectedVersion: 1,
+        storagePolicyId: pinnedPolicyId,
+      },
+    });
+    expect(overwriteV2.statusCode).toBe(201);
+    const v2Id = overwriteV2.json<{ upload: { id: string } }>().upload.id;
+    await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${v2Id}/uploading`,
+      headers: { cookie: aliceCookie2 },
+    });
+    await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${v2Id}/provider-stored`,
+      headers: { cookie: aliceCookie2 },
+      payload: { remoteFileId: "it-drive-v2", remoteEtag: '"v2"', actualBytes: 2000 },
+    });
+    const commitV2 = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/${v2Id}/commit`,
+      headers: { cookie: aliceCookie2 },
+      payload: {},
+    });
+    expect(commitV2.statusCode).toBe(200);
+    expect(commitV2.json()).toMatchObject({
+      upload: { status: "COMPLETED", targetVersion: "2" },
+      object: { currentVersion: "2", sizeBytes: "2000" },
+    });
+
+    // 9f. Concurrent FOR UPDATE placement race against remaining 1000 bytes on pinned drive3:
+    // two simultaneous 600-byte placements -> exactly ONE succeeds (201) and ONE fails (409)!
+    const [placeRaceA, placeRaceB] = await Promise.all([
+      app.inject({
+        method: "POST",
+        url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/reserve`,
+        headers: { cookie: aliceCookie2 },
+        payload: { key: "race-a.bin", expectedBytes: 600, storagePolicyId: pinnedPolicyId },
+      }),
+      app.inject({
+        method: "POST",
+        url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}/uploads/reserve`,
+        headers: { cookie: aliceCookie2 },
+        payload: { key: "race-b.bin", expectedBytes: 600, storagePolicyId: pinnedPolicyId },
+      }),
+    ]);
+    expect([placeRaceA.statusCode, placeRaceB.statusCode].sort()).toEqual([201, 409]);
+
+    // 9g. Cross-organization bucket isolation
+    const bobBucketRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgAId}/buckets/${bucketId}`,
+      headers: { cookie: bobCookie },
+    });
+    expect(bobBucketRes.statusCode).toBe(403);
+  }, 30_000);
 });

@@ -52,7 +52,17 @@ describe("@buckit/env", () => {
       ).PORT,
     ).toBe(3001);
     expect(parseEnv(s3GatewayEnvSchema, base, "s3-gateway").PORT).toBe(3002);
-    expect(parseEnv(workerEnvSchema, base, "worker").PORT).toBe(3003);
+    expect(
+      parseEnv(
+        workerEnvSchema,
+        {
+          ...base,
+          CREDENTIALS_ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
+          CREDENTIALS_ACTIVE_KEY_ID: TEST_ENCRYPTION_KEY_ID,
+        },
+        "worker",
+      ).PORT,
+    ).toBe(3003);
   });
 
   it("rejects weak AUTH_SECRET and invalid encryption keys without leaking values", () => {
@@ -112,6 +122,8 @@ describe("@buckit/env", () => {
         {
           DATABASE_URL: secretLikeValue,
           PORT: "99999",
+          CREDENTIALS_ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
+          CREDENTIALS_ACTIVE_KEY_ID: TEST_ENCRYPTION_KEY_ID,
         },
         "worker",
       );

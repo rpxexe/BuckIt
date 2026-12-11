@@ -57,13 +57,33 @@ export interface GoogleDriveTransport {
 export class GoogleDriveTransportError extends Error {
   readonly code: string;
   readonly httpStatus: number;
+  readonly retryAfterSeconds: number | undefined;
 
-  constructor(code: string, httpStatus: number, message: string) {
+  constructor(code: string, httpStatus: number, message: string, retryAfterSeconds?: number) {
     super(message);
     this.name = "GoogleDriveTransportError";
     this.code = code;
     this.httpStatus = httpStatus;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+function parseRetryAfterSeconds(headerValue: string | null): number {
+  if (!headerValue) {
+    return 60;
+  }
+  const asInt = Number.parseInt(headerValue.trim(), 10);
+  if (Number.isFinite(asInt) && asInt > 0) {
+    return Math.min(asInt, 3600);
+  }
+  const asDateMs = Date.parse(headerValue);
+  if (Number.isFinite(asDateMs)) {
+    const diffSec = Math.ceil((asDateMs - Date.now()) / 1000);
+    if (diffSec > 0) {
+      return Math.min(diffSec, 3600);
+    }
+  }
+  return 60;
 }
 
 function parseOptionalBigInt(value: unknown): bigint | null {
@@ -203,6 +223,16 @@ export class DefaultGoogleDriveTransport implements GoogleDriveTransport {
     });
 
     if (!response.ok) {
+      if (response.status === 429) {
+        const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get("retry-after"));
+        throw new GoogleDriveTransportError(
+          "RATE_LIMITED",
+          429,
+          `Google Drive rate limit exceeded (retry after ${retryAfterSeconds}s)`,
+          retryAfterSeconds,
+        );
+      }
+
       throw new GoogleDriveTransportError(
         response.status === 401 ? "OAUTH_TOKEN_INVALID" : "DRIVE_API_ERROR",
         response.status,
@@ -289,13 +319,17 @@ export class GoogleDriveProviderAdapter implements StorageProviderContract<
     } catch (error) {
       const code =
         error instanceof GoogleDriveTransportError ? error.code : "GOOGLE_DRIVE_HEALTH_FAILED";
+      const retryAfterSeconds =
+        error instanceof GoogleDriveTransportError ? error.retryAfterSeconds : undefined;
+      const nextStatus = code === "RATE_LIMITED" ? ("DEGRADED" as const) : ("ERROR" as const);
       return {
         healthy: false,
-        status: "ERROR",
+        status: nextStatus,
         latencyMs: Math.round(performance.now() - startedAt),
         checkedAt,
         errorCode: code,
         errorMessage: sanitizeDriveError(error, context.credentials),
+        ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
         quota: {
           supported: true,
           totalBytes: null,

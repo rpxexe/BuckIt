@@ -2,12 +2,15 @@ import type { KeyManagementProvider } from "@buckit/crypto";
 import type { BuckItPrismaClient, PostgresHealthResult } from "@buckit/db";
 import { buildHealthPayload, evaluateReadiness, type DependencyCheckResult } from "@buckit/health";
 import { IdentityError, ValidationError, type BuckItAuth } from "@buckit/identity";
+import type { BuckItInngestClient } from "@buckit/inngest-events";
 import { REQUEST_ID_HEADER, resolveRequestId, type BuckItLogger } from "@buckit/logger";
 import type { GoogleDriveTransport, GoogleOAuthConfig, S3HealthTransport } from "@buckit/providers";
 import Fastify from "fastify";
 import { createActorResolver, type ActorResolver } from "./routes/actor-middleware.js";
 import { registerAuthRoutes } from "./routes/auth.js";
+import { registerPoolRoutes } from "./routes/pools.js";
 import { registerProviderRoutes } from "./routes/providers.js";
+import { registerStorageRoutes } from "./routes/storage.js";
 import { registerV1Routes } from "./routes/v1.js";
 
 export interface BuildManagementApiOptions {
@@ -24,6 +27,7 @@ export interface BuildManagementApiOptions {
   googleOAuthConfig?: GoogleOAuthConfig | undefined;
   googleTransport?: GoogleDriveTransport | undefined;
   s3Transport?: S3HealthTransport | undefined;
+  inngest?: BuckItInngestClient | undefined;
 }
 
 export function buildManagementApiApp(options: BuildManagementApiOptions) {
@@ -117,6 +121,21 @@ export function buildManagementApiApp(options: BuildManagementApiOptions) {
         googleOAuthConfig: options.googleOAuthConfig,
         googleTransport: options.googleTransport,
         s3Transport: options.s3Transport,
+      });
+
+      registerPoolRoutes(app, {
+        prisma: options.prisma,
+        kms: options.kms,
+        logger: options.logger,
+        requireActor,
+        googleOAuthConfig: options.googleOAuthConfig,
+        googleTransport: options.googleTransport,
+        inngest: options.inngest,
+      });
+
+      registerStorageRoutes(app, {
+        prisma: options.prisma,
+        requireActor,
       });
     }
   }

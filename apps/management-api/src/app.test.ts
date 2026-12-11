@@ -90,6 +90,17 @@ function createMockApiPrisma(orgs: Organization[], memberships: Membership[], pr
     auditEvent: {
       findMany: () => Promise.resolve([]),
     },
+    storagePool: {
+      findMany: () => Promise.resolve([]),
+      findUnique: () => Promise.resolve(null),
+    },
+    storagePolicy: {
+      findMany: () => Promise.resolve([]),
+    },
+    bucket: {
+      findMany: () => Promise.resolve([]),
+      findFirst: () => Promise.resolve(null),
+    },
   };
 
   return db as unknown as BuckItPrismaClient;
@@ -390,6 +401,276 @@ describe("@buckit/management-api", () => {
       },
     });
     expect(createBlocked.statusCode).toBe(403);
+
+    const listPoolsAllowed = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgAId}/pools`,
+    });
+    expect(listPoolsAllowed.statusCode).toBe(200);
+    expect(listPoolsAllowed.json()).toEqual({ pools: [] });
+
+    const createPoolBlocked = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/pools`,
+      payload: { name: "Blocked Pool" },
+    });
+    expect(createPoolBlocked.statusCode).toBe(403);
+
+    const allocateBlocked = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/pools/${randomUUID()}/allocate`,
+      payload: { requiredBytes: 1024 },
+    });
+    expect(allocateBlocked.statusCode).toBe(403);
+
+    await app.close();
+  });
+
+  it("rejects cross-organization pool access and supports async refresh dispatch", async () => {
+    const now = new Date();
+    const userAId = randomUUID();
+    const orgAId = randomUUID();
+    const orgBId = randomUUID();
+    const kms = EnvKeyManagementProvider.fromConfig(`k1:${randomBytes(32).toString("hex")}`, "k1");
+
+    const prisma = createMockApiPrisma(
+      [
+        {
+          id: orgAId,
+          name: "Org A",
+          slug: "org-a",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: orgBId,
+          name: "Org B",
+          slug: "org-b",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      [
+        {
+          id: randomUUID(),
+          organizationId: orgAId,
+          userId: userAId,
+          roleId: "role-ADMIN",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      [],
+    );
+
+    const poolId = randomUUID();
+    const connId = randomUUID();
+    (
+      prisma as unknown as {
+        storagePool: { findUnique: () => Promise<unknown> };
+      }
+    ).storagePool.findUnique = () =>
+      Promise.resolve({
+        id: poolId,
+        organizationId: orgAId,
+        projectId: null,
+        name: "Primary Pool",
+        allocationPolicy: "MOST_AVAILABLE",
+        status: "ACTIVE",
+        quotaStaleAfterSeconds: 3600,
+        minFreeReserveBytes: 0n,
+        roundRobinCursor: 0,
+        createdById: userAId,
+        createdAt: now,
+        updatedAt: now,
+        members: [
+          {
+            id: randomUUID(),
+            organizationId: orgAId,
+            poolId,
+            providerConnectionId: connId,
+            priority: 1,
+            weight: 100,
+            status: "ACTIVE",
+            lastAllocatedAt: null,
+            createdAt: now,
+            updatedAt: now,
+            providerConnection: {
+              id: connId,
+              organizationId: orgAId,
+              projectId: null,
+              providerType: "GOOGLE_DRIVE",
+              name: "Drive 1",
+              status: "CONNECTED",
+              publicConfig: {
+                providerType: "GOOGLE_DRIVE",
+                googleAccountEmail: "drive1@test.local",
+                googleAccountId: "perm-1",
+              },
+              credentialsEncrypted: null,
+              encryptionKeyId: "k1",
+              tokenExpiresAt: null,
+              quotaTotalBytes: 1000n,
+              quotaUsedBytes: 100n,
+              quotaAvailableBytes: 900n,
+              quotaSyncedAt: now,
+              quotaConfidence: "HIGH",
+              reservedBytes: 0n,
+              rateLimitedUntil: null,
+              consecutiveFailures: 0,
+              lastHealthCheckAt: now,
+              lastHealthStatus: "ok",
+              lastErrorCode: null,
+              lastErrorMessage: null,
+              createdById: userAId,
+              disconnectedAt: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+
+    const inngestSend = vi.fn().mockResolvedValue({ ids: ["evt-1"] });
+
+    const app = buildManagementApiApp({
+      logger: createSilentLogger(),
+      checkPostgres: () => Promise.resolve({ status: "ok", latencyMs: 1 }),
+      prisma,
+      kms,
+      inngest: { send: inngestSend } as never,
+      resolveActor: () =>
+        Promise.resolve({
+          userId: userAId,
+          sessionId: randomUUID(),
+          email: "admin@org-a.test",
+          name: "Admin",
+        }),
+    });
+
+    const crossOrgRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgBId}/pools`,
+    });
+    expect(crossOrgRes.statusCode).toBe(403);
+
+    const refreshRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/pools/${poolId}/refresh`,
+      payload: { mode: "async" },
+    });
+    expect(refreshRes.statusCode).toBe(202);
+    expect(refreshRes.json()).toEqual({
+      queuedCount: 1,
+      mode: "async",
+      poolId,
+    });
+    expect(inngestSend).toHaveBeenCalledTimes(1);
+
+    await app.close();
+  });
+
+  it("enforces RBAC and tenant isolation on Phase 5 bucket, policy, and upload endpoints", async () => {
+    const now = new Date();
+    const roUserId = randomUUID();
+    const orgAId = randomUUID();
+    const orgBId = randomUUID();
+    const kms = EnvKeyManagementProvider.fromConfig(`k1:${randomBytes(32).toString("hex")}`, "k1");
+
+    const prisma = createMockApiPrisma(
+      [
+        {
+          id: orgAId,
+          name: "Org A",
+          slug: "org-a",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: orgBId,
+          name: "Org B",
+          slug: "org-b",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      [
+        {
+          id: randomUUID(),
+          organizationId: orgAId,
+          userId: roUserId,
+          roleId: "role-READONLY",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      [],
+    );
+
+    const app = buildManagementApiApp({
+      logger: createSilentLogger(),
+      checkPostgres: () => Promise.resolve({ status: "ok", latencyMs: 1 }),
+      prisma,
+      kms,
+      resolveActor: () =>
+        Promise.resolve({
+          userId: roUserId,
+          sessionId: randomUUID(),
+          email: "ro@org-a.test",
+          name: "Readonly",
+        }),
+    });
+
+    const listPoliciesOk = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgAId}/storage-policies`,
+    });
+    expect(listPoliciesOk.statusCode).toBe(200);
+    expect(listPoliciesOk.json()).toEqual({ policies: [] });
+
+    const listBucketsOk = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgAId}/buckets`,
+    });
+    expect(listBucketsOk.statusCode).toBe(200);
+    expect(listBucketsOk.json()).toEqual({ buckets: [] });
+
+    const createPolicyBlocked = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/storage-policies`,
+      payload: {
+        name: "Blocked Policy",
+        mode: "PINNED_PROVIDER",
+        pinnedProviderConnectionId: randomUUID(),
+      },
+    });
+    expect(createPolicyBlocked.statusCode).toBe(403);
+
+    const createBucketBlocked = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets`,
+      payload: { name: "blocked-bucket", projectId: randomUUID() },
+    });
+    expect(createBucketBlocked.statusCode).toBe(403);
+
+    const initiateUploadBlocked = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/buckets/${randomUUID()}/uploads`,
+      payload: { key: "obj.txt", expectedBytes: 128 },
+    });
+    expect(initiateUploadBlocked.statusCode).toBe(403);
+
+    const crossOrgPolicies = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgBId}/storage-policies`,
+    });
+    expect(crossOrgPolicies.statusCode).toBe(403);
 
     await app.close();
   });
