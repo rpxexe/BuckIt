@@ -1,5 +1,6 @@
+import { Readable } from "node:stream";
 import { redactStringSecrets } from "@buckit/logger";
-import { CodeChallengeMethod, OAuth2Client } from "google-auth-library";
+import { TimeoutError, retryWithBackoff, withTimeout, type TelemetryRegistry } from "@buckit/telemetry";
 import {
   PROVIDER_CAPABILITIES,
   type ProviderHealthCheckResult,
@@ -7,6 +8,27 @@ import {
   type StorageProviderContract,
 } from "../contract.js";
 import type { GoogleDriveCredentials, GoogleDrivePublicConfig } from "../schemas.js";
+
+export interface GoogleDriveTransportResilienceOptions {
+  requestTimeoutMs?: number | undefined;
+  maxRetries?: number | undefined;
+  retryBaseMs?: number | undefined;
+  retryMaxMs?: number | undefined;
+  metrics?: TelemetryRegistry | undefined;
+}
+
+function isTransientDriveError(error: unknown): boolean {
+  if (error instanceof TimeoutError) return true;
+  if (error instanceof GoogleDriveTransportError) {
+    if (error.code === "OAUTH_REVOKED" || error.code === "OAUTH_TOKEN_INVALID" || error.code === "DRIVE_FILE_NOT_FOUND") {
+      return false;
+    }
+    return error.httpStatus === 429 || error.httpStatus >= 500;
+  }
+  return error instanceof TypeError;
+}
+
+import { CodeChallengeMethod, OAuth2Client } from "google-auth-library";
 
 export const GOOGLE_DRIVE_OAUTH_SCOPES = ["https://www.googleapis.com/auth/drive.file"] as const;
 
@@ -54,6 +76,40 @@ export interface GoogleDriveTransport {
   }): Promise<GoogleDriveAboutInfo>;
 }
 
+export interface GoogleDriveUploadResult {
+  fileId: string;
+  sizeBytes: bigint;
+  md5Checksum?: string | undefined;
+}
+
+export interface GoogleDriveDownloadResult {
+  stream: Readable;
+  contentLength?: bigint | undefined;
+  contentType?: string | undefined;
+}
+
+export interface GoogleDriveDataTransport {
+  uploadFileStream(params: {
+    accessToken: string;
+    name: string;
+    mimeType?: string | undefined;
+    stream: Readable;
+    knownLength?: bigint | undefined;
+    abortSignal?: AbortSignal | undefined;
+  }): Promise<GoogleDriveUploadResult>;
+  downloadFileStream(params: {
+    accessToken: string;
+    fileId: string;
+    range?: { start: bigint; end: bigint } | undefined;
+    abortSignal?: AbortSignal | undefined;
+  }): Promise<GoogleDriveDownloadResult>;
+  deleteFile(params: {
+    accessToken: string;
+    fileId: string;
+    abortSignal?: AbortSignal | undefined;
+  }): Promise<void>;
+}
+
 export class GoogleDriveTransportError extends Error {
   readonly code: string;
   readonly httpStatus: number;
@@ -96,7 +152,13 @@ function parseOptionalBigInt(value: unknown): bigint | null {
   return null;
 }
 
-export class DefaultGoogleDriveTransport implements GoogleDriveTransport {
+export class DefaultGoogleDriveTransport implements GoogleDriveTransport, GoogleDriveDataTransport {
+  private readonly resilience: GoogleDriveTransportResilienceOptions;
+
+  constructor(resilience: GoogleDriveTransportResilienceOptions = {}) {
+    this.resilience = resilience;
+  }
+
   buildAuthorizationUrl(params: {
     oauthConfig: GoogleOAuthConfig;
     state: string;
@@ -214,31 +276,59 @@ export class DefaultGoogleDriveTransport implements GoogleDriveTransport {
   }): Promise<GoogleDriveAboutInfo> {
     const url =
       "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,permissionId),storageQuota(limit,usage)";
-    const response = await fetch(url, {
-      method: "GET",
-      headers: {
-        authorization: `Bearer ${params.accessToken}`,
+    const timeoutMs = this.resilience.requestTimeoutMs ?? 5000;
+    const response = await retryWithBackoff(
+      () =>
+        withTimeout(
+          async (signal) => {
+            const res = await fetch(url, {
+              method: "GET",
+              headers: { authorization: `Bearer ${params.accessToken}` },
+              signal,
+            });
+            if (!res.ok) {
+              if (res.status === 429) {
+                const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get("retry-after"));
+                throw new GoogleDriveTransportError(
+                  "RATE_LIMITED",
+                  429,
+                  `Google Drive rate limit exceeded (retry after ${retryAfterSeconds}s)`,
+                  retryAfterSeconds,
+                );
+              }
+              throw new GoogleDriveTransportError(
+                res.status === 401 ? "OAUTH_TOKEN_INVALID" : "DRIVE_API_ERROR",
+                res.status,
+                `Google Drive about API returned HTTP ${res.status}`,
+              );
+            }
+            return res;
+          },
+          timeoutMs,
+          "gdrive.getAbout",
+          params.abortSignal,
+        ),
+      {
+        operation: "gdrive.getAbout",
+        maxAttempts: this.resilience.maxRetries ?? 3,
+        baseDelayMs: this.resilience.retryBaseMs ?? 150,
+        maxDelayMs: this.resilience.retryMaxMs ?? 3000,
+        shouldRetry: isTransientDriveError,
+        getDelayOverrideMs: (err) =>
+          err instanceof GoogleDriveTransportError && err.retryAfterSeconds !== undefined
+            ? err.retryAfterSeconds * 1000
+            : undefined,
+        abortSignal: params.abortSignal,
+        onRetry: () => {
+          this.resilience.metrics?.incCounter(
+            "buckit_provider_retries_total",
+            "Bounded provider retry attempts",
+            1,
+            { operation: "getAbout", providerType: "GOOGLE_DRIVE" },
+          );
+        },
       },
-      signal: params.abortSignal ?? AbortSignal.timeout(5000),
-    });
-
-    if (!response.ok) {
-      if (response.status === 429) {
-        const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get("retry-after"));
-        throw new GoogleDriveTransportError(
-          "RATE_LIMITED",
-          429,
-          `Google Drive rate limit exceeded (retry after ${retryAfterSeconds}s)`,
-          retryAfterSeconds,
-        );
-      }
-
-      throw new GoogleDriveTransportError(
-        response.status === 401 ? "OAUTH_TOKEN_INVALID" : "DRIVE_API_ERROR",
-        response.status,
-        `Google Drive about API returned HTTP ${response.status}`,
-      );
-    }
+    );
 
     const body = (await response.json()) as {
       user?: { emailAddress?: string; permissionId?: string };
@@ -251,6 +341,253 @@ export class DefaultGoogleDriveTransport implements GoogleDriveTransport {
       quotaLimitBytes: parseOptionalBigInt(body.storageQuota?.limit),
       quotaUsageBytes: parseOptionalBigInt(body.storageQuota?.usage),
     };
+  }
+
+  async uploadFileStream(params: {
+    accessToken: string;
+    name: string;
+    mimeType?: string | undefined;
+    stream: Readable;
+    knownLength?: bigint | undefined;
+    abortSignal?: AbortSignal | undefined;
+  }): Promise<GoogleDriveUploadResult> {
+    const mimeType = params.mimeType ?? "application/octet-stream";
+    const initHeaders: Record<string, string> = {
+      authorization: `Bearer ${params.accessToken}`,
+      "content-type": "application/json; charset=UTF-8",
+      "x-upload-content-type": mimeType,
+    };
+    if (params.knownLength !== undefined) {
+      initHeaders["x-upload-content-length"] = params.knownLength.toString();
+    }
+
+    const initResponse = await fetch(
+      "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,size,md5Checksum",
+      {
+        method: "POST",
+        headers: initHeaders,
+        body: JSON.stringify({ name: params.name, mimeType }),
+        ...(params.abortSignal ? { signal: params.abortSignal } : {}),
+      },
+    );
+
+    if (!initResponse.ok) {
+      if (initResponse.status === 429) {
+        const retryAfterSeconds = parseRetryAfterSeconds(initResponse.headers.get("retry-after"));
+        throw new GoogleDriveTransportError(
+          "RATE_LIMITED",
+          429,
+          `Google Drive rate limit exceeded (retry after ${retryAfterSeconds}s)`,
+          retryAfterSeconds,
+        );
+      }
+      throw new GoogleDriveTransportError(
+        initResponse.status === 401 ? "OAUTH_TOKEN_INVALID" : "DRIVE_UPLOAD_INIT_ERROR",
+        initResponse.status,
+        `Google Drive upload init returned HTTP ${initResponse.status}`,
+      );
+    }
+
+    const sessionUri = initResponse.headers.get("location");
+    if (!sessionUri) {
+      throw new GoogleDriveTransportError(
+        "DRIVE_UPLOAD_SESSION_MISSING",
+        502,
+        "Google Drive resumable upload response did not include Location header",
+      );
+    }
+
+    const uploadHeaders: Record<string, string> = {
+      "content-type": mimeType,
+    };
+    if (params.knownLength !== undefined) {
+      uploadHeaders["content-length"] = params.knownLength.toString();
+    }
+
+    const webBody = Readable.toWeb(params.stream) as unknown as NonNullable<RequestInit["body"]>;
+    const uploadResponse = await fetch(sessionUri, {
+      method: "PUT",
+      headers: uploadHeaders,
+      body: webBody,
+      duplex: "half",
+      ...(params.abortSignal ? { signal: params.abortSignal } : {}),
+    });
+
+    if (!uploadResponse.ok) {
+      if (uploadResponse.status === 429) {
+        const retryAfterSeconds = parseRetryAfterSeconds(uploadResponse.headers.get("retry-after"));
+        throw new GoogleDriveTransportError(
+          "RATE_LIMITED",
+          429,
+          `Google Drive rate limit exceeded (retry after ${retryAfterSeconds}s)`,
+          retryAfterSeconds,
+        );
+      }
+      throw new GoogleDriveTransportError(
+        uploadResponse.status === 401 ? "OAUTH_TOKEN_INVALID" : "DRIVE_UPLOAD_ERROR",
+        uploadResponse.status,
+        `Google Drive upload stream returned HTTP ${uploadResponse.status}`,
+      );
+    }
+
+    const body = (await uploadResponse.json()) as {
+      id?: string;
+      size?: string | number;
+      md5Checksum?: string;
+    };
+    if (!body.id) {
+      throw new GoogleDriveTransportError(
+        "DRIVE_UPLOAD_INVALID_RESPONSE",
+        502,
+        "Google Drive upload response did not include file id",
+      );
+    }
+
+    return {
+      fileId: body.id,
+      sizeBytes: parseOptionalBigInt(body.size) ?? params.knownLength ?? 0n,
+      md5Checksum: body.md5Checksum,
+    };
+  }
+
+  async downloadFileStream(params: {
+    accessToken: string;
+    fileId: string;
+    range?: { start: bigint; end: bigint } | undefined;
+    abortSignal?: AbortSignal | undefined;
+  }): Promise<GoogleDriveDownloadResult> {
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${params.accessToken}`,
+    };
+    if (params.range) {
+      headers["range"] = `bytes=${params.range.start.toString()}-${params.range.end.toString()}`;
+    }
+
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(params.fileId)}?alt=media`;
+    const timeoutMs = this.resilience.requestTimeoutMs ?? 30_000;
+    const response = await retryWithBackoff(
+      () =>
+        withTimeout(
+          async (signal) => {
+            const res = await fetch(url, { method: "GET", headers, signal });
+            if (!res.ok) {
+              if (res.status === 429) {
+                const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get("retry-after"));
+                throw new GoogleDriveTransportError(
+                  "RATE_LIMITED",
+                  429,
+                  `Google Drive rate limit exceeded (retry after ${retryAfterSeconds}s)`,
+                  retryAfterSeconds,
+                );
+              }
+              throw new GoogleDriveTransportError(
+                res.status === 401
+                  ? "OAUTH_TOKEN_INVALID"
+                  : res.status === 404
+                    ? "DRIVE_FILE_NOT_FOUND"
+                    : "DRIVE_DOWNLOAD_ERROR",
+                res.status,
+                `Google Drive download returned HTTP ${res.status}`,
+              );
+            }
+            return res;
+          },
+          timeoutMs,
+          "gdrive.download",
+          params.abortSignal,
+        ),
+      {
+        operation: "gdrive.download",
+        maxAttempts: this.resilience.maxRetries ?? 3,
+        baseDelayMs: this.resilience.retryBaseMs ?? 150,
+        maxDelayMs: this.resilience.retryMaxMs ?? 3000,
+        shouldRetry: isTransientDriveError,
+        getDelayOverrideMs: (err) =>
+          err instanceof GoogleDriveTransportError && err.retryAfterSeconds !== undefined
+            ? err.retryAfterSeconds * 1000
+            : undefined,
+        abortSignal: params.abortSignal,
+        onRetry: () => {
+          this.resilience.metrics?.incCounter(
+            "buckit_provider_retries_total",
+            "Bounded provider retry attempts",
+            1,
+            { operation: "download", providerType: "GOOGLE_DRIVE" },
+          );
+        },
+      },
+    );
+
+    const contentLength = parseOptionalBigInt(response.headers.get("content-length"));
+    const contentType = response.headers.get("content-type") ?? undefined;
+    const stream = response.body ? Readable.fromWeb(response.body) : Readable.from([]);
+
+    return {
+      stream,
+      contentLength: contentLength ?? undefined,
+      contentType,
+    };
+  }
+
+  async deleteFile(params: {
+    accessToken: string;
+    fileId: string;
+    abortSignal?: AbortSignal | undefined;
+  }): Promise<void> {
+    const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(params.fileId)}`;
+    const timeoutMs = this.resilience.requestTimeoutMs ?? 10_000;
+    await retryWithBackoff(
+      () =>
+        withTimeout(
+          async (signal) => {
+            const response = await fetch(url, {
+              method: "DELETE",
+              headers: { authorization: `Bearer ${params.accessToken}` },
+              signal,
+            });
+            if (response.status === 404 || response.ok) {
+              return;
+            }
+            if (response.status === 429) {
+              const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get("retry-after"));
+              throw new GoogleDriveTransportError(
+                "RATE_LIMITED",
+                429,
+                `Google Drive rate limit exceeded (retry after ${retryAfterSeconds}s)`,
+                retryAfterSeconds,
+              );
+            }
+            throw new GoogleDriveTransportError(
+              response.status === 401 ? "OAUTH_TOKEN_INVALID" : "DRIVE_DELETE_ERROR",
+              response.status,
+              `Google Drive delete returned HTTP ${response.status}`,
+            );
+          },
+          timeoutMs,
+          "gdrive.delete",
+          params.abortSignal,
+        ),
+      {
+        operation: "gdrive.delete",
+        maxAttempts: this.resilience.maxRetries ?? 3,
+        baseDelayMs: this.resilience.retryBaseMs ?? 150,
+        maxDelayMs: this.resilience.retryMaxMs ?? 3000,
+        shouldRetry: isTransientDriveError,
+        getDelayOverrideMs: (err) =>
+          err instanceof GoogleDriveTransportError && err.retryAfterSeconds !== undefined
+            ? err.retryAfterSeconds * 1000
+            : undefined,
+        abortSignal: params.abortSignal,
+        onRetry: () => {
+          this.resilience.metrics?.incCounter(
+            "buckit_provider_retries_total",
+            "Bounded provider retry attempts",
+            1,
+            { operation: "delete", providerType: "GOOGLE_DRIVE" },
+          );
+        },
+      },
+    );
   }
 }
 

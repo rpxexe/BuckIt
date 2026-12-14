@@ -11,6 +11,7 @@ import {
 } from "@buckit/db";
 import type { AuthenticatedActor } from "@buckit/identity";
 import { createLogger } from "@buckit/logger";
+import { AlertService, SlidingWindowRateLimiter, createServiceTelemetry } from "@buckit/telemetry";
 import { describe, expect, it, vi } from "vitest";
 import { buildManagementApiApp } from "./app.js";
 
@@ -24,8 +25,14 @@ function createSilentLogger() {
 }
 
 function createMockApiPrisma(orgs: Organization[], memberships: Membership[], projects: Project[]) {
-  const roles = new Map<RoleKey, { id: string; key: RoleKey }>(
-    SYSTEM_ROLES.map((r) => [r.key, { id: `role-${r.key}`, key: r.key }]),
+  const roles = new Map<
+    RoleKey,
+    { id: string; key: RoleKey; rank: number; permissions: readonly string[] }
+  >(
+    SYSTEM_ROLES.map((r) => [
+      r.key,
+      { id: `role-${r.key}`, key: r.key, rank: r.rank, permissions: [...r.permissions] },
+    ]),
   );
 
   const db = {
@@ -100,6 +107,10 @@ function createMockApiPrisma(orgs: Organization[], memberships: Membership[], pr
     bucket: {
       findMany: () => Promise.resolve([]),
       findFirst: () => Promise.resolve(null),
+    },
+    s3AccessKey: {
+      findMany: () => Promise.resolve([]),
+      findUnique: () => Promise.resolve(null),
     },
   };
 
@@ -385,6 +396,24 @@ describe("@buckit/management-api", () => {
       capabilities: {
         GOOGLE_DRIVE: { supportsQuota: true, supportsOAuthRefresh: true },
         S3_COMPATIBLE: { supportsQuota: false, supportsNativeMultipart: true },
+        AWS_S3: {
+          supportsQuota: false,
+          supportsNativeMultipart: true,
+          supportsFlexibleChecksums: true,
+          preferredAddressingStyle: "virtual-hosted",
+        },
+        CLOUDFLARE_R2: {
+          supportsQuota: false,
+          supportsNativeMultipart: true,
+          supportsFlexibleChecksums: false,
+          preferredAddressingStyle: "path",
+        },
+        MINIO: {
+          supportsQuota: false,
+          supportsNativeMultipart: true,
+          supportsFlexibleChecksums: false,
+          preferredAddressingStyle: "path",
+        },
       },
     });
 
@@ -401,6 +430,45 @@ describe("@buckit/management-api", () => {
       },
     });
     expect(createBlocked.statusCode).toBe(403);
+
+    const createR2Blocked = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/providers/cloudflare-r2`,
+      payload: {
+        name: "Blocked R2",
+        accountId: "0123456789abcdef0123456789abcdef",
+        bucket: "blocked-r2-bucket",
+        accessKeyId: "AKIA12345678",
+        secretAccessKey: "supersecretkey123",
+      },
+    });
+    expect(createR2Blocked.statusCode).toBe(403);
+
+    const createMinioBlocked = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/providers/minio`,
+      payload: {
+        name: "Blocked MinIO",
+        endpoint: "https://minio.local:9000",
+        bucket: "blocked-minio",
+        accessKeyId: "AKIA12345678",
+        secretAccessKey: "supersecretkey123",
+      },
+    });
+    expect(createMinioBlocked.statusCode).toBe(403);
+
+    const createAwsBlocked = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/providers/aws-s3`,
+      payload: {
+        name: "Blocked AWS",
+        region: "us-east-1",
+        bucket: "blocked-aws",
+        accessKeyId: "AKIA12345678",
+        secretAccessKey: "supersecretkey123",
+      },
+    });
+    expect(createAwsBlocked.statusCode).toBe(403);
 
     const listPoolsAllowed = await app.inject({
       method: "GET",
@@ -671,6 +739,386 @@ describe("@buckit/management-api", () => {
       url: `/api/v1/orgs/${orgBId}/storage-policies`,
     });
     expect(crossOrgPolicies.statusCode).toBe(403);
+
+    await app.close();
+  });
+
+  it("enforces RBAC, show-once secret issuance, and role ceiling on Phase 6 S3 access keys", async () => {
+    const now = new Date();
+    const adminUserId = randomUUID();
+    const orgAId = randomUUID();
+    const orgBId = randomUUID();
+    const kms = EnvKeyManagementProvider.fromConfig(`k1:${randomBytes(32).toString("hex")}`, "k1");
+
+    const storedKeys = new Map<string, Record<string, unknown>>();
+    const prisma = createMockApiPrisma(
+      [
+        {
+          id: orgAId,
+          name: "Org A",
+          slug: "org-a",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      [
+        {
+          id: randomUUID(),
+          organizationId: orgAId,
+          userId: adminUserId,
+          roleId: "role-ADMIN",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      [],
+    );
+
+    const mutablePrisma = prisma as unknown as {
+      s3AccessKey: Record<string, unknown>;
+      auditEvent: Record<string, unknown>;
+    };
+    mutablePrisma.auditEvent["create"] = () => Promise.resolve({ id: randomUUID() });
+    mutablePrisma.s3AccessKey = {
+      findMany: ({ where }: { where: { organizationId: string } }) =>
+        Promise.resolve(
+          [...storedKeys.values()].filter((k) => k["organizationId"] === where.organizationId),
+        ),
+      findUnique: ({
+        where,
+      }: {
+        where: { id_organizationId?: { id: string; organizationId: string } };
+      }) => {
+        if (where.id_organizationId) {
+          const item = storedKeys.get(where.id_organizationId.id);
+          if (item && item["organizationId"] === where.id_organizationId.organizationId) {
+            return Promise.resolve(item);
+          }
+        }
+        return Promise.resolve(null);
+      },
+      create: ({ data }: { data: Record<string, unknown> }) => {
+        const row: Record<string, unknown> = {
+          ...data,
+          status: "ACTIVE",
+          lastUsedAt: null,
+          revokedAt: null,
+          revokedById: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+        storedKeys.set(row["id"] as string, row);
+        return Promise.resolve(row);
+      },
+      update: ({
+        where,
+        data,
+      }: {
+        where: { id_organizationId: { id: string; organizationId: string } };
+        data: Record<string, unknown>;
+      }) => {
+        const row = storedKeys.get(where.id_organizationId.id)!;
+        const updated = { ...row, ...data, updatedAt: new Date() };
+        storedKeys.set(where.id_organizationId.id, updated);
+        return Promise.resolve(updated);
+      },
+    };
+
+    const app = buildManagementApiApp({
+      logger: createSilentLogger(),
+      checkPostgres: () => Promise.resolve({ status: "ok", latencyMs: 1 }),
+      prisma,
+      kms,
+      resolveActor: () =>
+        Promise.resolve({
+          userId: adminUserId,
+          sessionId: randomUUID(),
+          email: "admin@org-a.test",
+          name: "Admin",
+        }),
+    });
+
+    // ADMIN cannot mint OWNER access key (privilege boundary)
+    const escalateRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/access-keys`,
+      payload: { name: "escalated-key", roleKey: "OWNER" },
+    });
+    expect(escalateRes.statusCode).toBe(403);
+
+    // ADMIN can issue MEMBER access key; secret returned once
+    const createRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgAId}/access-keys`,
+      payload: { name: "ci-key", roleKey: "MEMBER" },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const issued = createRes.json<{
+      accessKey: { id: string; accessKeyId: string; secretLast4: string; status: string };
+      secretAccessKey: string;
+    }>();
+    expect(issued.accessKey.accessKeyId).toMatch(/^BKIA[A-Z2-7]{16}$/);
+    expect(issued.secretAccessKey).toHaveLength(64);
+    expect(issued.accessKey.secretLast4).toBe(issued.secretAccessKey.slice(-4));
+
+    // Listing & fetching never expose secretAccessKey or encrypted envelope
+    const listRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgAId}/access-keys`,
+    });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.body).not.toContain(issued.secretAccessKey);
+    expect(listRes.body).not.toContain("secretMaterialEncrypted");
+
+    // Revoking key marks status REVOKED
+    const revokeRes = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/orgs/${orgAId}/access-keys/${issued.accessKey.id}`,
+    });
+    expect(revokeRes.statusCode).toBe(200);
+    expect(revokeRes.json()).toMatchObject({
+      accessKey: { id: issued.accessKey.id, status: "REVOKED" },
+    });
+
+    // Cross-org access denied
+    const crossOrgRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgBId}/access-keys`,
+    });
+    expect(crossOrgRes.statusCode).toBe(403);
+
+    await app.close();
+  });
+
+  it("redirects browser Google Drive OAuth callbacks back to the dashboard instead of returning raw JSON", async () => {
+    const kms = EnvKeyManagementProvider.fromConfig(
+      `k1:${randomBytes(32).toString("hex")}`,
+      "k1",
+    );
+    const prisma = createMockApiPrisma([], [], []);
+    const mutablePrisma = prisma as unknown as {
+      oauthState: Record<string, unknown>;
+    };
+    mutablePrisma.oauthState = {
+      findUnique: () => Promise.resolve(null),
+    };
+
+    const app = buildManagementApiApp({
+      logger: createSilentLogger(),
+      checkPostgres: () => Promise.resolve({ status: "ok", latencyMs: 1 }),
+      prisma,
+      kms,
+      trustedOrigins: ["http://localhost:3000", "http://localhost:3001"],
+      googleOAuthConfig: {
+        clientId: "test-client-id",
+        clientSecret: "test-client-secret",
+        redirectUri: "http://localhost:3001/api/v1/providers/google-drive/oauth/callback",
+      },
+      resolveActor: () =>
+        Promise.resolve({
+          userId: randomUUID(),
+          sessionId: randomUUID(),
+          email: "owner@org-a.test",
+          name: "Owner",
+        }),
+    });
+
+    // Browser navigation with Google OAuth error redirects cleanly to dashboard
+    const deniedRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/providers/google-drive/oauth/callback?error=access_denied",
+      headers: {
+        host: "localhost:3001",
+        accept: "text/html,application/xhtml+xml",
+      },
+    });
+    expect(deniedRes.statusCode).toBe(302);
+    expect(deniedRes.headers["location"]).toBe(
+      "http://localhost:3000/providers?oauth=error&message=Google%20authorization%20failed%20(access_denied)",
+    );
+
+    // Browser navigation with invalid/unconfigured state redirects cleanly to dashboard
+    const errorRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/providers/google-drive/oauth/callback?code=abc&state=bad-state",
+      headers: {
+        host: "localhost:3001",
+        accept: "text/html,application/xhtml+xml",
+      },
+    });
+    expect(errorRes.statusCode).toBe(302);
+    expect(errorRes.headers["location"]).toMatch(
+      /^http:\/\/localhost:3000\/providers\?oauth=error&message=/,
+    );
+
+    // Non-browser API call preserves JSON error response
+    const apiRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/providers/google-drive/oauth/callback?code=abc&state=bad-state",
+    });
+    expect(apiRes.statusCode).toBe(400);
+
+    await app.close();
+  });
+
+  it("publishes the Phase 12 S3 compatibility matrix on GET /api/v1/s3/compatibility without claiming universal support", async () => {
+    const kms = EnvKeyManagementProvider.fromConfig(
+      `k1:${randomBytes(32).toString("hex")}`,
+      "k1",
+    );
+    const app = buildManagementApiApp({
+      logger: createSilentLogger(),
+      checkPostgres: () => Promise.resolve({ status: "ok", latencyMs: 1 }),
+      prisma: createMockApiPrisma([], [], []),
+      kms,
+      resolveActor: () =>
+        Promise.resolve({
+          userId: randomUUID(),
+          sessionId: randomUUID(),
+          email: "guest@test",
+          name: "Guest",
+        }),
+    });
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/s3/compatibility",
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json<{
+      phase: string;
+      universalS3CompatibilityClaimed: boolean;
+      operations: Array<{ operation: string; providers: Record<string, string> }>;
+    }>();
+    expect(body.universalS3CompatibilityClaimed).toBe(false);
+    expect(body.operations.some((op) => op.operation === "PutBucketCors")).toBe(true);
+    expect(body.operations.some((op) => op.operation === "PutBucketPolicy")).toBe(true);
+    expect(body.operations.some((op) => op.operation === "PutBucketVersioning")).toBe(true);
+    expect(
+      body.operations.some((op) => op.operation === "PutBucketLifecycleConfiguration"),
+    ).toBe(true);
+    expect(
+      body.operations.find((op) => op.operation === "GetObject")?.providers["GOOGLE_DRIVE"],
+    ).toBe("emulated");
+    expect(
+      body.operations.find((op) => op.operation === "CopyObject")?.providers["AWS_S3"],
+    ).toBe("unsupported");
+
+    await app.close();
+  });
+
+  it("enforces rate limits, exposes Prometheus /metrics, propagates traceparent, and serves dead-letters & alerts APIs", async () => {
+    const orgId = randomUUID();
+    const userId = randomUUID();
+    const kms = EnvKeyManagementProvider.fromConfig(
+      `k1:${randomBytes(32).toString("hex")}`,
+      "k1",
+    );
+    const telemetry = createServiceTelemetry({ service: "management-api-test" });
+    const rateLimiter = new SlidingWindowRateLimiter({ windowMs: 60_000, maxRequests: 5 });
+
+    const org: Organization = {
+      id: orgId,
+      name: "Ops Org",
+      slug: "ops-org",
+      status: "ACTIVE",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const membership: Membership = {
+      id: randomUUID(),
+      organizationId: orgId,
+      userId,
+      roleId: "role-ADMIN",
+      status: "ACTIVE",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const alerts = new AlertService({ logger: createSilentLogger(), metrics: telemetry.metrics });
+    const mockRecon = {
+      listDeadLetters: vi.fn().mockResolvedValue([{ id: "dlq-1", status: "PENDING_REVIEW" }]),
+      resolveDeadLetter: vi.fn().mockResolvedValue({ id: "dlq-1", status: "RESOLVED" }),
+      runFullReconciliation: vi.fn().mockResolvedValue({
+        reconciledIncompleteCount: 1,
+        verifiedCommittedCount: 0,
+        cleanedOrphanSegmentsCount: 2,
+        abortedMultipartsCount: 0,
+        reclaimedReservationsCount: 0,
+        deadLetterRetriedCount: 0,
+        deadLetterResolvedCount: 0,
+        deadLetterEscalatedCount: 0,
+      }),
+    };
+
+    const prisma = createMockApiPrisma([org], [membership], []);
+    const prismaAny = prisma as unknown as Record<string, unknown>;
+    prismaAny["operationalAlert"] = {
+      findFirst: () => Promise.resolve(null),
+      findMany: () => Promise.resolve([]),
+      findUnique: () =>
+        Promise.resolve({ id: "alert-1", organizationId: orgId, status: "OPEN" }),
+      create: ({ data }: { data: Record<string, unknown> }) => Promise.resolve({ id: "alert-1", ...data }),
+      update: ({ data }: { data: Record<string, unknown> }) => Promise.resolve({ id: "alert-1", ...data }),
+    };
+
+    const dbAlerts = new AlertService({
+      prisma,
+      logger: createSilentLogger(),
+      metrics: telemetry.metrics,
+    });
+    void alerts;
+
+    const app = buildManagementApiApp({
+      logger: createSilentLogger(),
+      checkPostgres: () => Promise.resolve({ status: "ok", latencyMs: 1 }),
+      prisma,
+      kms,
+      rateLimiter,
+      telemetry,
+      alerts: dbAlerts,
+      reconciliationService: mockRecon as never,
+      resolveActor: () =>
+        Promise.resolve({
+          userId,
+          sessionId: randomUUID(),
+          email: "admin@ops.test",
+          name: "Ops",
+        }),
+    });
+
+    const dlqList = await app.inject({
+      method: "GET",
+      url: `/api/v1/orgs/${orgId}/reconciliation/dead-letters`,
+      headers: { traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" },
+    });
+    expect(dlqList.statusCode).toBe(200);
+    expect(dlqList.headers["traceparent"]).toBe(
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    );
+    expect(dlqList.json<{ deadLetters: unknown[] }>().deadLetters).toHaveLength(1);
+
+    const runRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/orgs/${orgId}/reconciliation/run`,
+      payload: { scope: "all", async: false },
+    });
+    expect(runRes.statusCode).toBe(200);
+    expect(mockRecon.runFullReconciliation).toHaveBeenCalledTimes(1);
+
+    const metricsRes = await app.inject({ method: "GET", url: "/metrics" });
+    expect(metricsRes.statusCode).toBe(200);
+    expect(metricsRes.body).toContain("buckit_http_requests_total");
+
+    // Exhaust remaining rate limit quota (2 already consumed of 5 -> consume 3 more, then 6th gets 429)
+    await app.inject({ method: "GET", url: `/api/v1/orgs/${orgId}/alerts` });
+    await app.inject({ method: "GET", url: `/api/v1/orgs/${orgId}/alerts` });
+    await app.inject({ method: "GET", url: `/api/v1/orgs/${orgId}/alerts` });
+    const limitedRes = await app.inject({ method: "GET", url: `/api/v1/orgs/${orgId}/alerts` });
+    expect(limitedRes.statusCode).toBe(429);
+    expect(limitedRes.headers["retry-after"]).toBeTruthy();
 
     await app.close();
   });

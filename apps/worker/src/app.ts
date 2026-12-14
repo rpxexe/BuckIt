@@ -1,5 +1,5 @@
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import type { PostgresHealthResult } from "@buckit/db";
+import type { BuckItPrismaClient, PostgresHealthResult } from "@buckit/db";
 import {
   createNodeOperationalServer,
   writeJsonResponse,
@@ -7,8 +7,21 @@ import {
 } from "@buckit/health";
 import type { BuckItInngestClient } from "@buckit/inngest-events";
 import type { BuckItLogger } from "@buckit/logger";
-import type { ProviderConnectionService, StoragePoolService } from "@buckit/providers";
-import type { BucketStorageService } from "@buckit/storage";
+import type { UsageMeteringService } from "@buckit/metering";
+import type {
+  GoogleDriveDataTransport,
+  ProviderConnectionService,
+  ProviderCredentialResolver,
+  S3DataTransport,
+  StoragePoolService,
+} from "@buckit/providers";
+import type {
+  BucketLifecycleService,
+  BucketStorageService,
+  ObjectDataPlaneService,
+  ReconciliationService,
+} from "@buckit/storage";
+import type { AlertService, ServiceTelemetry } from "@buckit/telemetry";
 import { serve } from "inngest/node";
 import { createWorkerFunctions } from "./jobs/drive-refresh.js";
 
@@ -23,6 +36,16 @@ export interface CreateWorkerServerOptions {
   providerService?: ProviderConnectionService | undefined;
   poolService?: StoragePoolService | undefined;
   storageService?: BucketStorageService | undefined;
+  meteringService?: UsageMeteringService | undefined;
+  lifecycleService?: BucketLifecycleService | undefined;
+  reconciliationService?: ReconciliationService | undefined;
+  dataPlane?: ObjectDataPlaneService | undefined;
+  credentialResolver?: ProviderCredentialResolver | undefined;
+  driveTransport?: GoogleDriveDataTransport | undefined;
+  s3Transport?: S3DataTransport | undefined;
+  telemetry?: ServiceTelemetry | undefined;
+  alerts?: AlertService | undefined;
+  prisma?: BuckItPrismaClient | undefined;
   inngestHandler?: InngestNodeRequestHandler | undefined;
 }
 
@@ -35,6 +58,16 @@ export function createWorkerServer(options: CreateWorkerServerOptions): Server {
       providerService: options.providerService,
       poolService: options.poolService,
       storageService: options.storageService,
+      meteringService: options.meteringService,
+      lifecycleService: options.lifecycleService,
+      reconciliationService: options.reconciliationService,
+      dataPlane: options.dataPlane,
+      credentialResolver: options.credentialResolver,
+      driveTransport: options.driveTransport,
+      s3Transport: options.s3Transport,
+      telemetry: options.telemetry,
+      alerts: options.alerts,
+      prisma: options.prisma,
       logger: options.logger,
     });
     inngestHandler = serve({
@@ -50,6 +83,7 @@ export function createWorkerServer(options: CreateWorkerServerOptions): Server {
     logger: options.logger,
     checkPostgres: options.checkPostgres,
     checkRedis: options.checkRedis,
+    telemetry: options.telemetry,
     fallbackHandler: async (req, res, { pathname, requestId }) => {
       if (pathname === "/api/inngest") {
         if (inngestHandler) {

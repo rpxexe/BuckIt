@@ -7,6 +7,7 @@ import {
   type IdempotencyRecord,
   type Membership,
   type ObjectSegment,
+  type ObjectVersion,
   type Organization,
   type Project,
   type Role,
@@ -21,6 +22,7 @@ import {
   type UploadOperation,
 } from "@buckit/db";
 import type { AuthenticatedActor } from "@buckit/identity";
+import type { S3ProviderType } from "@buckit/providers";
 
 function makePrismaError(code: string): Prisma.PrismaClientKnownRequestError {
   return new Prisma.PrismaClientKnownRequestError(`Simulated Prisma error ${code}`, {
@@ -88,22 +90,30 @@ export function createS3Connection(params: {
   id: string;
   organizationId: string;
   name: string;
+  providerType?: S3ProviderType;
   status?: StorageProviderConnection["status"];
+  consecutiveFailures?: number;
+  rateLimitedUntil?: Date | null;
+  forcePathStyle?: boolean;
+  endpoint?: string;
+  region?: string;
 }): StorageProviderConnection {
   const now = new Date();
+  const providerType = params.providerType ?? "S3_COMPATIBLE";
   return {
     id: params.id,
     organizationId: params.organizationId,
     projectId: null,
     name: params.name,
-    providerType: "S3_COMPATIBLE",
+    providerType,
     status: params.status ?? "CONNECTED",
     publicConfig: {
-      providerType: "S3_COMPATIBLE",
-      endpoint: "https://s3.us-east-1.amazonaws.com",
-      region: "us-east-1",
+      providerType,
+      endpoint: params.endpoint ?? "https://s3.us-east-1.amazonaws.com",
+      region: params.region ?? (providerType === "CLOUDFLARE_R2" ? "auto" : "us-east-1"),
       bucket: `bucket-${params.name}`,
-      forcePathStyle: true,
+      forcePathStyle: params.forcePathStyle ?? providerType !== "AWS_S3",
+      accessKeyIdPreview: "AKIA****1234",
     },
     credentialsEncrypted: null,
     encryptionKeyId: "k1",
@@ -114,8 +124,8 @@ export function createS3Connection(params: {
     quotaSyncedAt: null,
     quotaConfidence: "UNKNOWN",
     reservedBytes: 0n,
-    rateLimitedUntil: null,
-    consecutiveFailures: 0,
+    rateLimitedUntil: params.rateLimitedUntil ?? null,
+    consecutiveFailures: params.consecutiveFailures ?? 0,
     lastHealthCheckAt: now,
     lastHealthStatus: "ok",
     lastErrorCode: null,
@@ -163,6 +173,7 @@ export function createStorageMockDb(seed?: {
   let policyMembers = new Map<string, StoragePolicyMember>();
   let buckets = new Map<string, Bucket>();
   let objects = new Map<string, StorageObject>();
+  let objectVersions = new Map<string, ObjectVersion>();
   let segments = new Map<string, ObjectSegment>();
   let reservations = new Map<string, StorageReservation>();
   let uploads = new Map<string, UploadOperation>();
@@ -200,6 +211,7 @@ export function createStorageMockDb(seed?: {
   let txQueue: Promise<void> = Promise.resolve();
 
   const db = {
+    $executeRaw: () => Promise.resolve(1),
     $transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
       let releaseLock!: () => void;
       const acquired = txQueue;
@@ -218,6 +230,7 @@ export function createStorageMockDb(seed?: {
       );
       const snapBuckets = new Map([...buckets.entries()].map(([k, v]) => [k, { ...v }]));
       const snapObjects = new Map([...objects.entries()].map(([k, v]) => [k, { ...v }]));
+      const snapObjectVersions = new Map([...objectVersions.entries()].map(([k, v]) => [k, { ...v }]));
       const snapSegments = new Map([...segments.entries()].map(([k, v]) => [k, { ...v }]));
       const snapReservations = new Map([...reservations.entries()].map(([k, v]) => [k, { ...v }]));
       const snapUploads = new Map([...uploads.entries()].map(([k, v]) => [k, { ...v }]));
@@ -234,6 +247,7 @@ export function createStorageMockDb(seed?: {
         policyMembers = snapPolicyMembers;
         buckets = snapBuckets;
         objects = snapObjects;
+        objectVersions = snapObjectVersions;
         segments = snapSegments;
         reservations = snapReservations;
         uploads = snapUploads;
@@ -402,6 +416,9 @@ export function createStorageMockDb(seed?: {
           quotaStaleAfterSeconds: data.quotaStaleAfterSeconds ?? 3600,
           minFreeReserveBytes: data.minFreeReserveBytes ?? 0n,
           allowStaleQuota: data.allowStaleQuota ?? false,
+          failurePolicy:
+            data.failurePolicy ??
+            (data.mode === "PINNED_PROVIDER" ? "FAIL_FAST" : "FALLBACK_TO_SECONDARY"),
           roundRobinCursor: 0,
           createdById: data.createdById ?? null,
           createdAt: now(),
@@ -592,6 +609,10 @@ export function createStorageMockDb(seed?: {
           name: data.name,
           defaultStoragePolicyId: data.defaultStoragePolicyId ?? null,
           status: data.status ?? "ACTIVE",
+          versioningStatus: data.versioningStatus ?? "DISABLED",
+          corsRules: data.corsRules ?? null,
+          bucketPolicy: data.bucketPolicy ?? null,
+          lifecycleRules: data.lifecycleRules ?? null,
           createdById: data.createdById ?? null,
           createdAt: now(),
           updatedAt: now(),
@@ -630,17 +651,44 @@ export function createStorageMockDb(seed?: {
     storageObject: {
       findMany: ({
         where,
+        take,
+        orderBy,
       }: {
-        where: { bucketId: string; organizationId: string; status: string };
-      }) =>
-        Promise.resolve(
-          [...objects.values()].filter(
-            (o) =>
-              o.bucketId === where.bucketId &&
-              o.organizationId === where.organizationId &&
-              o.status === where.status,
-          ),
-        ),
+        where: {
+          bucketId: string;
+          organizationId: string;
+          status: string;
+          AND?: Array<{ key?: { startsWith?: string; gt?: string } }>;
+          key?: { startsWith?: string; gt?: string };
+        };
+        take?: number;
+        orderBy?: { key?: "asc" | "desc" };
+      }) => {
+        const filters = [...(where.key ? [{ key: where.key }] : []), ...(where.AND ?? [])];
+        let rows = [...objects.values()].filter((o) => {
+          if (
+            o.bucketId !== where.bucketId ||
+            o.organizationId !== where.organizationId ||
+            o.status !== where.status
+          ) {
+            return false;
+          }
+          for (const cond of filters) {
+            if (cond.key?.startsWith && !o.key.startsWith(cond.key.startsWith)) return false;
+            if (cond.key?.gt !== undefined && !(o.key > cond.key.gt)) return false;
+          }
+          return true;
+        });
+        if (orderBy?.key === "asc") {
+          rows.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+        } else if (orderBy?.key === "desc") {
+          rows.sort((a, b) => (a.key > b.key ? -1 : a.key < b.key ? 1 : 0));
+        }
+        if (take !== undefined) {
+          rows = rows.slice(0, take);
+        }
+        return Promise.resolve(rows);
+      },
       findFirst: ({
         where,
       }: {
@@ -684,11 +732,13 @@ export function createStorageMockDb(seed?: {
           bucketId: data.bucketId,
           key: data.key,
           currentVersion: data.currentVersion ?? 1n,
+          latestVersionId: data.latestVersionId ?? null,
           sizeBytes: data.sizeBytes,
           contentType: data.contentType ?? "application/octet-stream",
           etag: data.etag ?? null,
           checksumSha256: data.checksumSha256 ?? null,
           metadata: data.metadata ?? {},
+          tags: data.tags ?? {},
           status: data.status ?? "ACTIVE",
           latestUploadOperationId: data.latestUploadOperationId ?? null,
           createdById: data.createdById ?? null,
@@ -714,15 +764,148 @@ export function createStorageMockDb(seed?: {
         return Promise.resolve(updated);
       },
     },
-    objectSegment: {
-      findMany: ({ where }: { where: { objectId?: string; isCurrent?: boolean } }) =>
+    objectVersion: {
+      count: ({ where }: { where: { objectId?: string } }) =>
         Promise.resolve(
-          [...segments.values()].filter(
-            (s) =>
-              (where.objectId === undefined || s.objectId === where.objectId) &&
-              (where.isCurrent === undefined || s.isCurrent === where.isCurrent),
-          ),
+          [...objectVersions.values()].filter(
+            (v) => where.objectId === undefined || v.objectId === where.objectId,
+          ).length,
         ),
+      findUnique: ({
+        where,
+      }: {
+        where: { bucketId_key_s3VersionId: { bucketId: string; key: string; s3VersionId: string } };
+      }) =>
+        Promise.resolve(
+          [...objectVersions.values()].find(
+            (v) =>
+              v.bucketId === where.bucketId_key_s3VersionId.bucketId &&
+              v.key === where.bucketId_key_s3VersionId.key &&
+              v.s3VersionId === where.bucketId_key_s3VersionId.s3VersionId,
+          ) ?? null,
+        ),
+      findFirst: ({
+        where,
+      }: {
+        where: { objectId?: string };
+      }) => {
+        const list = [...objectVersions.values()]
+          .filter((v) => where.objectId === undefined || v.objectId === where.objectId)
+          .sort((a, b) => (a.versionNumber > b.versionNumber ? -1 : 1));
+        return Promise.resolve(list[0] ?? null);
+      },
+      findMany: ({
+        where,
+      }: {
+        where: { bucketId?: string; organizationId?: string; key?: { startsWith?: string } };
+      }) =>
+        Promise.resolve(
+          [...objectVersions.values()]
+            .filter(
+              (v) =>
+                (where.bucketId === undefined || v.bucketId === where.bucketId) &&
+                (where.organizationId === undefined || v.organizationId === where.organizationId) &&
+                (where.key?.startsWith === undefined || v.key.startsWith(where.key.startsWith)),
+            )
+            .sort((a, b) => {
+              if (a.key < b.key) return -1;
+              if (a.key > b.key) return 1;
+              return a.versionNumber > b.versionNumber ? -1 : a.versionNumber < b.versionNumber ? 1 : 0;
+            }),
+        ),
+      create: ({ data }: { data: Omit<ObjectVersion, "id"> & { id?: string } }) => {
+        const row: ObjectVersion = {
+          id: data.id ?? randomUUID(),
+          organizationId: data.organizationId,
+          bucketId: data.bucketId,
+          objectId: data.objectId,
+          key: data.key,
+          versionNumber: data.versionNumber,
+          s3VersionId: data.s3VersionId,
+          isDeleteMarker: data.isDeleteMarker ?? false,
+          isLatest: data.isLatest ?? true,
+          sizeBytes: data.sizeBytes ?? 0n,
+          contentType: data.contentType ?? "application/octet-stream",
+          etag: data.etag ?? null,
+          checksumSha256: data.checksumSha256 ?? null,
+          metadata: data.metadata ?? {},
+          tags: data.tags ?? {},
+          uploadOperationId: data.uploadOperationId ?? null,
+          createdAt: data.createdAt ?? now(),
+        };
+        objectVersions.set(row.id, row);
+        return Promise.resolve(row);
+      },
+      update: ({ where, data }: { where: { id: string }; data: Partial<ObjectVersion> }) => {
+        const existing = objectVersions.get(where.id);
+        if (!existing) return Promise.reject(makePrismaError("P2025"));
+        const updated = { ...existing, ...data };
+        objectVersions.set(updated.id, updated);
+        return Promise.resolve(updated);
+      },
+      updateMany: ({
+        where,
+        data,
+      }: {
+        where: { objectId?: string; isLatest?: boolean; isDeleteMarker?: boolean };
+        data: Partial<ObjectVersion>;
+      }) => {
+        let count = 0;
+        for (const [id, v] of objectVersions.entries()) {
+          if (
+            (where.objectId === undefined || v.objectId === where.objectId) &&
+            (where.isLatest === undefined || v.isLatest === where.isLatest) &&
+            (where.isDeleteMarker === undefined || v.isDeleteMarker === where.isDeleteMarker)
+          ) {
+            objectVersions.set(id, { ...v, ...data });
+            count += 1;
+          }
+        }
+        return Promise.resolve({ count });
+      },
+      delete: ({ where }: { where: { id: string } }) => {
+        const existing = objectVersions.get(where.id);
+        if (!existing) return Promise.reject(makePrismaError("P2025"));
+        objectVersions.delete(where.id);
+        return Promise.resolve(existing);
+      },
+    },
+    objectSegment: {
+      findMany: ({
+        where,
+        include,
+      }: {
+        where: {
+          objectId?: string;
+          isCurrent?: boolean;
+          version?: bigint;
+          status?: string | { in: string[] };
+          uploadOperationId?: string;
+        };
+        include?: { providerConnection?: boolean };
+      }) => {
+        const list = [...segments.values()].filter(
+          (s) =>
+            (where.objectId === undefined || s.objectId === where.objectId) &&
+            (where.isCurrent === undefined || s.isCurrent === where.isCurrent) &&
+            (where.version === undefined || s.version === where.version) &&
+            (where.uploadOperationId === undefined ||
+              s.uploadOperationId === where.uploadOperationId) &&
+            (where.status === undefined ||
+              (typeof where.status === "string"
+                ? s.status === where.status
+                : where.status.in.includes(s.status))),
+        );
+        if (include?.providerConnection) {
+          return Promise.resolve(
+            list.map((s) => ({
+              ...s,
+              providerConnection: connections.get(s.providerConnectionId)!,
+            })),
+          );
+        }
+        return Promise.resolve(list);
+      },
       create: ({
         data,
       }: {
@@ -740,6 +923,8 @@ export function createStorageMockDb(seed?: {
           bucketId: data.bucketId,
           objectId: data.objectId ?? null,
           uploadOperationId: data.uploadOperationId,
+          multipartUploadPartId: data.multipartUploadPartId ?? null,
+          partNumber: data.partNumber ?? null,
           storageReservationId: data.storageReservationId ?? null,
           providerConnectionId: data.providerConnectionId,
           segmentIndex: data.segmentIndex ?? 0,
@@ -770,15 +955,25 @@ export function createStorageMockDb(seed?: {
         where,
         data,
       }: {
-        where: { uploadOperationId?: string; objectId?: string; isCurrent?: boolean };
+        where: {
+          id?: { in: string[] };
+          uploadOperationId?: string;
+          objectId?: string;
+          version?: bigint;
+          status?: string;
+          isCurrent?: boolean;
+        };
         data: Partial<ObjectSegment>;
       }) => {
         let count = 0;
         for (const s of segments.values()) {
           if (
+            (where.id === undefined || where.id.in.includes(s.id)) &&
             (where.uploadOperationId === undefined ||
               s.uploadOperationId === where.uploadOperationId) &&
             (where.objectId === undefined || s.objectId === where.objectId) &&
+            (where.version === undefined || s.version === where.version) &&
+            (where.status === undefined || s.status === where.status) &&
             (where.isCurrent === undefined || s.isCurrent === where.isCurrent)
           ) {
             segments.set(s.id, { ...s, ...data, updatedAt: now() });
@@ -789,6 +984,23 @@ export function createStorageMockDb(seed?: {
       },
     },
     storageReservation: {
+      findUnique: ({
+        where,
+      }: {
+        where: { id_organizationId: { id: string; organizationId: string } };
+      }) => {
+        const r = reservations.get(where.id_organizationId.id);
+        return Promise.resolve(
+          r && r.organizationId === where.id_organizationId.organizationId ? r : null,
+        );
+      },
+      update: ({ where, data }: { where: { id: string }; data: Partial<StorageReservation> }) => {
+        const r = reservations.get(where.id);
+        if (!r) return Promise.reject(makePrismaError("P2025"));
+        const updated = { ...r, ...data };
+        reservations.set(updated.id, updated);
+        return Promise.resolve(updated);
+      },
       findMany: ({ where }: { where: { status: string; expiresAt: { lte: Date } } }) =>
         Promise.resolve(
           [...reservations.values()].filter(
@@ -840,7 +1052,29 @@ export function createStorageMockDb(seed?: {
         return Promise.resolve({ count: 1 });
       },
     },
+    multipartUploadPart: {
+      updateMany: () => Promise.resolve({ count: 0 }),
+    },
     uploadOperation: {
+      findMany: ({
+        where,
+      }: {
+        where: {
+          bucketId?: string;
+          organizationId?: string;
+          uploadMode?: string;
+          status?: string;
+        };
+      }) =>
+        Promise.resolve(
+          [...uploads.values()].filter(
+            (u) =>
+              (where.bucketId === undefined || u.bucketId === where.bucketId) &&
+              (where.organizationId === undefined || u.organizationId === where.organizationId) &&
+              (where.uploadMode === undefined || u.uploadMode === where.uploadMode) &&
+              (where.status === undefined || u.status === where.status),
+          ),
+        ),
       findFirst: ({
         where,
       }: {
@@ -859,7 +1093,10 @@ export function createStorageMockDb(seed?: {
         include,
       }: {
         where: { id?: string; id_organizationId?: { id: string; organizationId: string } };
-        include?: { segments?: unknown; storageReservations?: unknown };
+        include?: {
+          segments?: boolean | { include?: { providerConnection?: boolean } };
+          storageReservations?: unknown;
+        };
       }) => {
         const id = where.id ?? where.id_organizationId?.id ?? "";
         const u = uploads.get(id);
@@ -870,13 +1107,20 @@ export function createStorageMockDb(seed?: {
         ) {
           return Promise.resolve(null);
         }
+        const includeSegConn =
+          typeof include?.segments === "object" && include.segments.include?.providerConnection;
         return Promise.resolve({
           ...u,
           ...(include?.segments
             ? {
                 segments: [...segments.values()]
                   .filter((s) => s.uploadOperationId === u.id)
-                  .sort((a, b) => a.segmentIndex - b.segmentIndex),
+                  .sort((a, b) => a.segmentIndex - b.segmentIndex)
+                  .map((s) =>
+                    includeSegConn
+                      ? { ...s, providerConnection: connections.get(s.providerConnectionId)! }
+                      : s,
+                  ),
               }
             : {}),
           ...(include?.storageReservations
@@ -912,6 +1156,8 @@ export function createStorageMockDb(seed?: {
           ifNoneMatch: data.ifNoneMatch ?? false,
           targetVersion: null,
           status: data.status ?? "INITIATED",
+          uploadMode: data.uploadMode ?? "SINGLE",
+          abortedAt: data.abortedAt ?? null,
           failureCode: null,
           failureMessage: null,
           idempotencyKey: data.idempotencyKey ?? null,

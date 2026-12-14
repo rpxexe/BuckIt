@@ -1,4 +1,11 @@
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  hkdfSync,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
 import { z } from "zod";
 
 const KEY_ID_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/;
@@ -312,4 +319,118 @@ export function generatePkcePair(): {
     codeVerifier,
     codeChallenge,
   };
+}
+
+const ACCESS_KEY_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const S3_ACCESS_KEY_PREFIX = "BKIA";
+const HMAC_SHA256_BLOCK_BYTES = 64;
+
+export const sigV4MaterialSchema = z.object({
+  v: z.literal(1),
+  alg: z.literal("HMAC-SHA256-K0"),
+  k0Base64: z.string().min(1),
+});
+
+export type SigV4MaterialPayload = z.infer<typeof sigV4MaterialSchema>;
+
+/**
+ * Derives the RFC 2104 HMAC-SHA256 base key for AWS SigV4 (`"AWS4" + secretAccessKey`).
+ * When `"AWS4" + secret` exceeds the 64-byte SHA-256 block size, HMAC reduces the key
+ * to `SHA256("AWS4" + secret)` (32 bytes), which is irreversible and retains full
+ * SigV4 signature-derivation equivalence without retaining plaintext secret bytes.
+ */
+export function deriveSigV4BaseKey(secretAccessKey: string): Buffer {
+  const kSecret = Buffer.from(`AWS4${secretAccessKey}`, "utf8");
+  try {
+    if (kSecret.length > HMAC_SHA256_BLOCK_BYTES) {
+      return createHash("sha256").update(kSecret).digest();
+    }
+    return Buffer.from(kSecret);
+  } finally {
+    kSecret.fill(0);
+  }
+}
+
+export interface GeneratedS3AccessKeyPair {
+  accessKeyId: string;
+  secretAccessKey: string;
+  secretLast4: string;
+  secretVerifierHash: string;
+  derivationKey: Buffer;
+}
+
+/**
+ * Generates an AWS-compatible access key ID (`BKIA` + 16 base32 chars) and a
+ * 64-character secret access key whose `"AWS4" + secret` exceeds 64 bytes so only
+ * its irreversible RFC 2104 SHA-256 base key (`K0`) ever needs to be stored.
+ */
+export function generateS3AccessKeyPair(): GeneratedS3AccessKeyPair {
+  const entropy = randomBytes(16);
+  let suffix = "";
+  for (const byte of entropy) {
+    suffix += ACCESS_KEY_ID_ALPHABET[byte & 31]!;
+  }
+  const accessKeyId = `${S3_ACCESS_KEY_PREFIX}${suffix}`;
+  const secretAccessKey = randomBytes(48).toString("base64url");
+  const secretLast4 = secretAccessKey.slice(-4);
+  const secretVerifierHash = sha256Hex(secretAccessKey);
+  const derivationKey = deriveSigV4BaseKey(secretAccessKey);
+
+  return {
+    accessKeyId,
+    secretAccessKey,
+    secretLast4,
+    secretVerifierHash,
+    derivationKey,
+  };
+}
+
+export async function encryptSigV4DerivationMaterial(
+  kms: KeyManagementProvider,
+  derivationKey: Buffer,
+  aadContext: string,
+): Promise<EncryptedEnvelope> {
+  if (derivationKey.length !== AES_256_KEY_BYTES) {
+    throw new CryptoError(
+      "INVALID_SIGV4_MATERIAL",
+      "SigV4 derivation key material must be 32 bytes",
+    );
+  }
+  const payload: SigV4MaterialPayload = {
+    v: 1,
+    alg: "HMAC-SHA256-K0",
+    k0Base64: derivationKey.toString("base64"),
+  };
+  return encryptJsonCredential(kms, payload, aadContext);
+}
+
+export async function decryptSigV4DerivationMaterial(
+  kms: KeyManagementProvider,
+  rawEnvelope: unknown,
+  aadContext: string,
+): Promise<Buffer> {
+  const payload = await decryptJsonCredential(kms, rawEnvelope, aadContext, sigV4MaterialSchema);
+  const decoded = Buffer.from(payload.k0Base64, "base64");
+  if (decoded.length !== AES_256_KEY_BYTES) {
+    throw new CryptoError(
+      "INVALID_SIGV4_MATERIAL",
+      "Decrypted SigV4 derivation material has invalid length",
+    );
+  }
+  return decoded;
+}
+
+export function verifyS3SecretVerifierHash(
+  secretAccessKey: string,
+  expectedVerifierHash: string,
+): boolean {
+  if (!/^[0-9a-f]{64}$/i.test(expectedVerifierHash)) {
+    return false;
+  }
+  const actual = Buffer.from(sha256Hex(secretAccessKey), "hex");
+  const expected = Buffer.from(expectedVerifierHash, "hex");
+  if (actual.length !== expected.length) {
+    return false;
+  }
+  return timingSafeEqual(actual, expected);
 }

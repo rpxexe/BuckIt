@@ -3,8 +3,10 @@ import {
   Prisma,
   type BuckItPrismaClient,
   type ObjectSegment,
+  type PlacementFailurePolicy,
   type PoolAllocationPolicy,
   type PoolMemberStatus,
+  type ProviderType,
   type QuotaConfidence,
   type StoragePolicy,
   type StoragePolicyMember,
@@ -35,6 +37,7 @@ import {
   PERSONAL_DRIVE_CAPACITY_DISCLAIMER,
   ProviderConnectionRepository,
   evaluateQuotaSnapshot,
+  isS3ProviderType,
   toSanitizedConnection,
   type SanitizedProviderConnection,
 } from "@buckit/providers";
@@ -86,6 +89,7 @@ export interface SanitizedStoragePolicy {
   quotaStaleAfterSeconds: number;
   minFreeReserveBytes: string;
   allowStaleQuota: boolean;
+  failurePolicy: PlacementFailurePolicy;
   roundRobinCursor: number;
   createdById: string | null;
   createdAt: Date;
@@ -98,6 +102,8 @@ export interface PlacementReservationResult {
   reservation: StorageReservation;
   segment: ObjectSegment;
   selectedConnection: SanitizedProviderConnection;
+  connectionRow: StorageProviderConnection;
+  usedFallback: boolean;
   usedStaleQuota: boolean;
   quotaConfidenceAtPlacement: QuotaConfidence;
   isCapacityGuaranteed: boolean;
@@ -107,6 +113,7 @@ export interface PlacementReservationResult {
 type PlacementExclusionReason =
   | "POOL_PAUSED"
   | "MEMBER_INACTIVE"
+  | "PROVIDER_TYPE_MISMATCH"
   | "DISCONNECTED"
   | "OAUTH_ERROR"
   | "RATE_LIMITED"
@@ -151,6 +158,7 @@ function toSanitizedPolicy(
     quotaStaleAfterSeconds: policy.quotaStaleAfterSeconds,
     minFreeReserveBytes: policy.minFreeReserveBytes.toString(),
     allowStaleQuota: policy.allowStaleQuota,
+    failurePolicy: policy.failurePolicy,
     roundRobinCursor: policy.roundRobinCursor,
     createdById: policy.createdById,
     createdAt: policy.createdAt,
@@ -181,6 +189,7 @@ function evaluateCandidateEligibility(params: {
   staleAfterSeconds: number;
   minFreeReserveBytes: bigint;
   allowStaleQuota: boolean;
+  providerTypeFilter?: ProviderType | undefined;
   stableSortKey: string;
   now: Date;
 }): EvaluatedPlacementCandidate {
@@ -222,6 +231,9 @@ function evaluateCandidateEligibility(params: {
   if (params.memberStatus !== "ACTIVE") {
     return makeExcluded("MEMBER_INACTIVE");
   }
+  if (params.providerTypeFilter && conn.providerType !== params.providerTypeFilter) {
+    return makeExcluded("PROVIDER_TYPE_MISMATCH");
+  }
   if (conn.status === "DISCONNECTED" || conn.status === "PENDING_OAUTH") {
     return makeExcluded("DISCONNECTED", null, "UNKNOWN", true);
   }
@@ -232,8 +244,8 @@ function evaluateCandidateEligibility(params: {
     return makeExcluded("OAUTH_ERROR", null, quota.confidence, quota.isStale);
   }
 
-  // S3-compatible providers declare supportsQuota=false (no bucket quota API).
-  if (conn.providerType === "S3_COMPATIBLE") {
+  // S3-family providers (AWS S3, Cloudflare R2, MinIO, S3-compatible) declare supportsQuota=false.
+  if (isS3ProviderType(conn.providerType)) {
     return {
       memberId: params.memberId,
       poolMemberId: params.poolMemberId,
@@ -287,6 +299,11 @@ function sortByPolicy(
   allocationPolicy: PoolAllocationPolicy,
 ): EvaluatedPlacementCandidate {
   const sorted = [...candidates].sort((a, b) => {
+    // Health-aware allocation: prefer connections with fewer consecutive health failures.
+    if (a.connection.consecutiveFailures !== b.connection.consecutiveFailures) {
+      return a.connection.consecutiveFailures - b.connection.consecutiveFailures;
+    }
+
     if (allocationPolicy === "PRIORITY") {
       if (a.priority !== b.priority) {
         return a.priority - b.priority;
@@ -566,6 +583,9 @@ export class StoragePolicyService {
             quotaStaleAfterSeconds: input.quotaStaleAfterSeconds,
             minFreeReserveBytes: input.minFreeReserveBytes,
             allowStaleQuota: input.allowStaleQuota,
+            failurePolicy:
+              input.failurePolicy ??
+              (input.mode === "PINNED_PROVIDER" ? "FAIL_FAST" : "FALLBACK_TO_SECONDARY"),
             createdById: actor.userId,
           },
         });
@@ -665,6 +685,17 @@ export class StoragePolicyService {
             },
           ]);
         }
+        if (
+          existing.mode === "PINNED_PROVIDER" &&
+          input.failurePolicy === "FALLBACK_TO_SECONDARY"
+        ) {
+          throw new ValidationError([
+            {
+              path: "failurePolicy",
+              message: "PINNED_PROVIDER policies must use FAIL_FAST failurePolicy",
+            },
+          ]);
+        }
         if (existing.mode === "PREFERRED_POOL" && !nextPool) {
           throw new ValidationError([
             {
@@ -734,6 +765,7 @@ export class StoragePolicyService {
             ...(input.allowStaleQuota !== undefined
               ? { allowStaleQuota: input.allowStaleQuota }
               : {}),
+            ...(input.failurePolicy !== undefined ? { failurePolicy: input.failurePolicy } : {}),
           },
         });
 
@@ -748,6 +780,7 @@ export class StoragePolicyService {
             ...(input.allocationPolicy !== undefined
               ? { allocationPolicy: input.allocationPolicy }
               : {}),
+            ...(input.failurePolicy !== undefined ? { failurePolicy: input.failurePolicy } : {}),
             ...(input.isDefault !== undefined ? { isDefault: input.isDefault } : {}),
           },
         });
@@ -1047,6 +1080,11 @@ export class StoragePolicyService {
       bucketDefaultPolicyId: string | null;
       requiredBytes: bigint;
       ttlSeconds: number;
+      segmentIndex?: number | undefined;
+      byteOffset?: bigint | undefined;
+      multipartUploadPartId?: string | undefined;
+      partNumber?: number | undefined;
+      providerTypeFilter?: ProviderType | undefined;
       allowStaleQuotaOverride?: boolean | undefined;
       now: Date;
     },
@@ -1067,6 +1105,7 @@ export class StoragePolicyService {
     const exclusionCounts: Record<string, number> = {};
     let chosen: EvaluatedPlacementCandidate;
     let poolIdUsed: string | null = null;
+    let usedFallback = false;
 
     if (policy.mode === "PINNED_PROVIDER") {
       if (!policy.pinnedProviderConnection) {
@@ -1087,6 +1126,7 @@ export class StoragePolicyService {
         staleAfterSeconds: policy.quotaStaleAfterSeconds,
         minFreeReserveBytes: policy.minFreeReserveBytes,
         allowStaleQuota,
+        providerTypeFilter: params.providerTypeFilter,
         stableSortKey: policy.pinnedProviderConnection.id,
         now: params.now,
       });
@@ -1142,6 +1182,7 @@ export class StoragePolicyService {
           staleAfterSeconds,
           minFreeReserveBytes: minReserve,
           allowStaleQuota,
+          providerTypeFilter: params.providerTypeFilter,
           stableSortKey: m.id,
           now: params.now,
         }),
@@ -1165,7 +1206,23 @@ export class StoragePolicyService {
         );
       }
 
-      if (policy.allocationPolicy === "ROUND_ROBIN") {
+      if (policy.allocationPolicy === "PRIORITY") {
+        const minPriority = Math.min(...evaluated.map((c) => c.priority));
+        const primaryEligible = eligible.filter((c) => c.priority === minPriority);
+        if (primaryEligible.length === 0 && policy.failurePolicy === "FAIL_FAST") {
+          const staleOnly = (exclusionCounts["STALE_QUOTA"] ?? 0) > 0 && !allowStaleQuota;
+          throw new PlacementError(
+            staleOnly ? "PLACEMENT_QUOTA_STALE" : "PREFERRED_PROVIDER_UNAVAILABLE",
+            "Primary priority provider(s) unavailable and policy failurePolicy is FAIL_FAST",
+            exclusionCounts,
+          );
+        }
+        chosen = sortByPolicy(
+          primaryEligible.length > 0 ? primaryEligible : eligible,
+          policy.allocationPolicy,
+        );
+        usedFallback = primaryEligible.length === 0;
+      } else if (policy.allocationPolicy === "ROUND_ROBIN") {
         const n = evaluated.length;
         const startOffset = ((pool.roundRobinCursor % n) + n) % n;
         let selectedIdx = -1;
@@ -1222,6 +1279,7 @@ export class StoragePolicyService {
           staleAfterSeconds: policy.quotaStaleAfterSeconds,
           minFreeReserveBytes: policy.minFreeReserveBytes,
           allowStaleQuota,
+          providerTypeFilter: params.providerTypeFilter,
           stableSortKey: m.id,
           now: params.now,
         }),
@@ -1233,9 +1291,27 @@ export class StoragePolicyService {
         }
       }
 
+      const preferredMembersCount = policy.members.filter((m) => m.isPreferred).length;
       const preferredEligible = evaluated.filter((c) => c.eligible && c.isPreferred);
       const fallbackEligible = evaluated.filter((c) => c.eligible && !c.isPreferred);
+
+      if (
+        preferredEligible.length === 0 &&
+        preferredMembersCount > 0 &&
+        policy.failurePolicy === "FAIL_FAST"
+      ) {
+        const staleOnly = (exclusionCounts["STALE_QUOTA"] ?? 0) > 0 && !allowStaleQuota;
+        throw new PlacementError(
+          staleOnly ? "PLACEMENT_QUOTA_STALE" : "PREFERRED_PROVIDER_UNAVAILABLE",
+          staleOnly
+            ? "Preferred group accounts have stale quota observations and failurePolicy is FAIL_FAST"
+            : "Preferred provider(s) unavailable and policy failurePolicy is FAIL_FAST",
+          exclusionCounts,
+        );
+      }
+
       const tierCandidates = preferredEligible.length > 0 ? preferredEligible : fallbackEligible;
+      usedFallback = preferredEligible.length === 0 && preferredMembersCount > 0;
 
       if (tierCandidates.length === 0) {
         const staleOnly = (exclusionCounts["STALE_QUOTA"] ?? 0) > 0 && !allowStaleQuota;
@@ -1312,10 +1388,14 @@ export class StoragePolicyService {
         organizationId: params.organizationId,
         bucketId: params.bucketId,
         uploadOperationId: params.uploadOperationId,
+        ...(params.multipartUploadPartId !== undefined
+          ? { multipartUploadPartId: params.multipartUploadPartId }
+          : {}),
+        ...(params.partNumber !== undefined ? { partNumber: params.partNumber } : {}),
         storageReservationId: reservation.id,
         providerConnectionId: updatedConn.id,
-        segmentIndex: 0,
-        byteOffset: 0n,
+        segmentIndex: params.segmentIndex ?? 0,
+        byteOffset: params.byteOffset ?? 0n,
         sizeBytes: params.requiredBytes,
         status: "PENDING",
       },
@@ -1333,6 +1413,8 @@ export class StoragePolicyService {
         policy.quotaStaleAfterSeconds,
         params.now,
       ),
+      connectionRow: updatedConn,
+      usedFallback,
       usedStaleQuota: chosen.isStale,
       quotaConfidenceAtPlacement: chosen.confidence,
       isCapacityGuaranteed: false,

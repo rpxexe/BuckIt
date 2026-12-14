@@ -19,8 +19,11 @@
     "@buckit/identity": "workspace:*",
     "@buckit/inngest-events": "workspace:*",
     "@buckit/logger": "workspace:*",
+    "@buckit/metering": "workspace:*",
     "@buckit/providers": "workspace:*",
+    "@buckit/s3-protocol": "workspace:*",
     "@buckit/storage": "workspace:*",
+    "@buckit/telemetry": "workspace:*",
     "fastify": "^5.12.8",
     "zod": "^4.6.7"
   },

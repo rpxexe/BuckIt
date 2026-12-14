@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1.7
+FROM node:24-alpine AS base
+RUN corepack enable
+WORKDIR /app
+
+FROM base AS deps
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/dashboard/package.json apps/dashboard/package.json
+COPY packages/config/package.json packages/config/package.json
+COPY packages/db/package.json packages/db/package.json
+COPY packages/env/package.json packages/env/package.json
+COPY packages/health/package.json packages/health/package.json
+COPY packages/logger/package.json packages/logger/package.json
+COPY packages/telemetry/package.json packages/telemetry/package.json
+RUN pnpm install --frozen-lockfile
+
+FROM deps AS builder
+COPY turbo.json ./
+COPY packages/config ./packages/config
+COPY packages/db ./packages/db
+COPY packages/env ./packages/env
+COPY packages/health ./packages/health
+COPY packages/logger ./packages/logger
+COPY packages/telemetry ./packages/telemetry
+COPY apps/dashboard ./apps/dashboard
+ENV NEXT_OUTPUT_STANDALONE=1
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN pnpm --filter @buckit/dashboard... build
+
+FROM node:24-alpine AS runner
+RUN apk add --no-cache tini wget && addgroup -g 10001 -S buckit && adduser -u 10001 -S buckit -G buckit
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV HOSTNAME=0.0.0.0
+ENV NEXT_TELEMETRY_DISABLED=1
+COPY --from=builder --chown=buckit:buckit /app/apps/dashboard/.next/standalone ./
+COPY --from=builder --chown=buckit:buckit /app/apps/dashboard/.next/static ./apps/dashboard/.next/static
+COPY --from=builder --chown=buckit:buckit /app/apps/dashboard/public ./apps/dashboard/public
+USER buckit
+EXPOSE 3000
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget -qO- "http://127.0.0.1:3000/healthz" || exit 1
+ENTRYPOINT ["/sbin/tini", "--"]
+CMD ["node", "apps/dashboard/server.js"]

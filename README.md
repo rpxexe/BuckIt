@@ -2,7 +2,7 @@
 
 Multi-tenant S3-compatible storage SaaS monorepo.
 
-> **Current status:** Phase 5 (Buckets, objects, object segments, storage policies with provider pinning, preferred provider groups, `MOST_AVAILABLE` / `ROUND_ROBIN` / `PRIORITY`, transactional `StorageReservation`s, explicit `UploadOperation` state machine `INITIATED` → `RESERVED` → `UPLOADING` → `PROVIDER_STORED` → `COMMITTING` → `COMPLETED` / `FAILED` / `RECONCILIATION_REQUIRED`, safe overwrites, and idempotency records). Pooled personal Google Drive accounts do **not** guarantee commercial storage capacity. Streaming S3 gateway & SigV4 data-plane operations are deferred to Phase 6+.
+> **Current status:** Phase 14 (Controlled Production Launch Readiness: multi-client S3 certification across AWS SDK JS v3, Boto3, AWS CLI, and `rclone v1.76.1`, concurrent stream/backpressure load testing, live PostgreSQL backup/restore & crash reconciliation rehearsal, Docker & Kubernetes manifests, security review, migration/rollback procedures, and public compatibility matrix).
 
 ## Architecture & Workspace Layout
 
@@ -20,16 +20,30 @@ buckit/
 │   ├── logger/           # Structured Pino JSON logger with secret redaction & request IDs
 │   ├── db/               # PostgreSQL pool, Prisma 7 client/migrations, system roles & seed
 │   ├── health/           # Shared /healthz, /readyz, optional Redis probe, and HTTP server helpers
-│   ├── identity/         # better-auth integration, repositories, RBAC, tenant services & audits
+│   ├── identity/         # better-auth integration, repositories, RBAC, S3 access keys & audits
 │   ├── inngest-events/   # Typed Inngest event definitions and client factory
 │   ├── providers/        # Storage provider contract, Drive pools/quotas, OAuth & health checks
+│   ├── s3-protocol/      # AWS SigV4 verifier, S3 XML serializers, error responses & path-style router
 │   └── storage/          # Buckets, objects, placement policies, reservations, upload state & idempotency
 ├── docs/
 │   ├── auth-and-tenancy.md
 │   ├── drive-pools-and-quotas.md
+│   ├── backup-and-restore.md
+│   ├── environment-and-deployment.md
+│   ├── incident-runbooks.md
 │   ├── key-management.md
+│   ├── migration-and-rollback.md
 │   ├── placement-and-upload-state-machine.md
-│   └── provider-compatibility.md
+│   ├── production-launch-readiness.md
+│   ├── provider-compatibility.md
+│   ├── s3-compatibility-matrix.json
+│   ├── s3-compatibility-matrix.md
+│   ├── s3-gateway-protocol.md
+│   └── security-review.md
+├── deploy/
+│   ├── docker/                 # Multi-stage Dockerfiles for services and dashboard
+│   ├── k8s/                    # Kubernetes manifests (Deployments, Job, PDB, HPA, Ingress, NetworkPolicy)
+│   └── docker-compose.prod.yml # Production Docker Compose stack
 └── docker-compose.yml    # Local PostgreSQL 16 and optional Redis 7
 ```
 
@@ -150,13 +164,21 @@ Every service exposes:
 
 - `/api/auth/*` (`better-auth` email/password sign-up, sign-in, sign-out, session)
 - `/api/v1/me`, `/api/v1/sessions`, `/api/v1/orgs`, `/api/v1/orgs/:orgId/members`, `/api/v1/orgs/:orgId/projects`, `/api/v1/orgs/:orgId/audit-events`
-- `/api/v1/providers/capabilities`, `/api/v1/orgs/:orgId/providers`, `/api/v1/orgs/:orgId/providers/s3`, `/api/v1/orgs/:orgId/providers/google-drive/oauth/start`, `/api/v1/orgs/:orgId/providers/google-drive/oauth/callback` (`GET /api/v1/providers/google-drive/oauth/callback`), `/api/v1/orgs/:orgId/providers/:providerId/{health-check,refresh-token,rotate-key}` (`DELETE` to disconnect)
+- `/api/v1/providers/capabilities`, `/api/v1/orgs/:orgId/providers`, `/api/v1/orgs/:orgId/providers/{s3,aws-s3,cloudflare-r2,minio}`, `/api/v1/orgs/:orgId/providers/google-drive/oauth/start`, `/api/v1/orgs/:orgId/providers/google-drive/oauth/callback` (`GET /api/v1/providers/google-drive/oauth/callback`), `/api/v1/orgs/:orgId/providers/:providerId/{health-check,refresh-token,rotate-key}` (`DELETE` to disconnect)
 - `/api/v1/orgs/:orgId/pools`, `/api/v1/orgs/:orgId/pools/:poolId`, `/api/v1/orgs/:orgId/pools/:poolId/members`, `/api/v1/orgs/:orgId/pools/:poolId/refresh` (`sync` or `async` via Inngest), `/api/v1/orgs/:orgId/pools/:poolId/allocate`, `/api/v1/orgs/:orgId/pools/:poolId/reservations/:reservationId/release`
-- `/api/v1/orgs/:orgId/storage-policies` (pinning, preferred pools, preferred provider groups), `/api/v1/orgs/:orgId/buckets`, `/api/v1/orgs/:orgId/buckets/:bucketId/objects`, `/api/v1/orgs/:orgId/buckets/:bucketId/object`, `/api/v1/orgs/:orgId/buckets/:bucketId/uploads` (`Idempotency-Key` + `reserve`/`uploading`/`provider-stored`/`commit`/`rollback`/`reconcile`)
+- `/api/v1/orgs/:orgId/storage-policies` (pinning, preferred pools, preferred provider groups), `/api/v1/orgs/:orgId/buckets`, `/api/v1/orgs/:orgId/buckets/:bucketId/objects` (cursor pagination), `/api/v1/orgs/:orgId/buckets/:bucketId/object`, `/api/v1/orgs/:orgId/buckets/:bucketId/uploads` (`Idempotency-Key` + `reserve`/`uploading`/`provider-stored`/`commit`/`rollback`/`reconcile`)
+- `/api/v1/orgs/:orgId/access-keys` (`GET`, `POST` show-once secret, `GET /:keyId`, `DELETE /:keyId` revoke, `POST /:keyId/rotate-key`)
+- `/api/v1/plans`, `/api/v1/billing/adapters`, `/api/v1/orgs/:orgId/plan`, `/api/v1/orgs/:orgId/usage`, `/api/v1/orgs/:orgId/usage/events`, `/api/v1/orgs/:orgId/usage/aggregates`, `/api/v1/orgs/:orgId/usage/reconcile`, and platform-admin `/api/v1/admin/plans*` / `/api/v1/admin/orgs/:orgId/plan` (see [docs/billing-and-metering.md](docs/billing-and-metering.md))
+
+`s3-gateway` additionally exposes (path-style SigV4):
+
+- `GET /` (`ListBuckets`), `HEAD /:bucket` (`HeadBucket`), `PUT /:bucket` (`CreateBucket`), `DELETE /:bucket` (`DeleteBucket`), `GET /:bucket?location` (`GetBucketLocation`), `GET /:bucket?list-type=2` (`ListObjectsV2`) / `GET /:bucket` (`ListObjects`)
+- `PUT /:bucket/:key` (`PutObject` streaming upload), `GET /:bucket/:key` (`GetObject` streaming + `Range` / `If-Range`), `HEAD /:bucket/:key` (`HeadObject`), `DELETE /:bucket/:key` (`DeleteObject`)
+- `POST /:bucket/:key?uploads` (`CreateMultipartUpload`), `PUT /:bucket/:key?uploadId=...&partNumber=...` (`UploadPart`), `GET /:bucket/:key?uploadId=...` (`ListParts`), `POST /:bucket/:key?uploadId=...` (`CompleteMultipartUpload`), `DELETE /:bucket/:key?uploadId=...` (`AbortMultipartUpload`)
 
 `worker` additionally exposes:
 
-- `GET/POST/PUT /api/inngest` — Inngest v4 handler for scheduled Drive quota refresh (`*/15 * * * *`), retryable single-account checks (`RetryAfterError` on HTTP 429, `NonRetriableError` on revoked OAuth), and expired reservation cleanup (`*/5 * * * *`).
+- `GET/POST/PUT /api/inngest` — Inngest v4 handler for scheduled Drive quota refresh (`*/15 * * * *`), retryable single-account checks (`RetryAfterError` on HTTP 429, `NonRetriableError` on revoked OAuth), expired reservation cleanup (`*/5 * * * *`), and periodic usage event aggregation (`*/5 * * * *`).
 
 Verify operational endpoints in PowerShell:
 

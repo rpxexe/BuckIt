@@ -36,7 +36,9 @@ describe("@buckit/s3-gateway", () => {
 
       const unimpl = await fetch(`http://127.0.0.1:${port}/my-bucket/object.txt`);
       expect(unimpl.status).toBe(501);
-      expect(await unimpl.json()).toMatchObject({ error: "NotImplemented" });
+      expect(unimpl.headers.get("content-type")).toBe("application/xml; charset=utf-8");
+      expect(unimpl.headers.get("x-amz-request-id")).toBeTruthy();
+      expect(await unimpl.text()).toContain("<Code>NotImplemented</Code>");
     } finally {
       await new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve())),

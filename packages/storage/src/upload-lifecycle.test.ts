@@ -418,4 +418,104 @@ describe("@buckit/storage upload state machine, overwrite safety & rollback", ()
     expect(expiredUpload.status).toBe("FAILED");
     expect(expiredUpload.failureCode).toBe("RESERVATION_EXPIRED");
   });
+
+  it("supports keyset cursor pagination and prefix filtering in listObjectsPage", async () => {
+    const orgId = randomUUID();
+    const projectId = randomUUID();
+    const userId = randomUUID();
+    const driveId = randomUUID();
+    const now = new Date("2026-12-13T10:00:00Z");
+
+    const mock = createStorageMockDb({
+      orgs: [
+        { id: orgId, name: "Org", slug: "org", status: "ACTIVE", createdAt: now, updatedAt: now },
+      ],
+      memberships: [
+        {
+          id: randomUUID(),
+          organizationId: orgId,
+          userId,
+          roleId: "role-OWNER",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      projects: [
+        {
+          id: projectId,
+          organizationId: orgId,
+          name: "Proj",
+          slug: "proj",
+          description: null,
+          status: "ACTIVE",
+          createdById: userId,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      connections: [
+        createDriveConnection({
+          id: driveId,
+          organizationId: orgId,
+          name: "drive-1",
+          totalBytes: 100_000n,
+          usedBytes: 0n,
+          quotaSyncedAt: now,
+        }),
+      ],
+      nowFn: () => now,
+    });
+
+    const actor = createTestActor(userId);
+    const policyService = new StoragePolicyService({ prisma: mock.prisma });
+    const storageService = new BucketStorageService({ prisma: mock.prisma, policyService });
+
+    await policyService.createPolicy(actor, orgId, {
+      name: "Pinned",
+      isDefault: true,
+      mode: "PINNED_PROVIDER",
+      pinnedProviderConnectionId: driveId,
+    });
+    const bucket = await storageService.createBucket(actor, orgId, {
+      name: "paginated-bkt",
+      projectId,
+    });
+
+    for (const key of ["logs/a.txt", "logs/b.txt", "logs/c.txt", "media/x.png"]) {
+      const init = await storageService.initiateAndReserveUpload(
+        actor,
+        orgId,
+        bucket.id,
+        { key, expectedBytes: 100 },
+        now,
+      );
+      await storageService.markUploadUploading(actor, orgId, bucket.id, init.upload.id);
+      await storageService.markProviderStored(actor, orgId, bucket.id, init.upload.id, {
+        remoteFileId: `f-${key}`,
+        actualBytes: 100,
+      });
+      await storageService.markCommitting(actor, orgId, bucket.id, init.upload.id);
+      await storageService.commitUpload(actor, orgId, bucket.id, init.upload.id, {
+        actualBytes: 100,
+      });
+    }
+
+    const page1 = await storageService.listObjectsPage(actor, orgId, bucket.id, {
+      prefix: "logs/",
+      limit: 2,
+    });
+    expect(page1.objects.map((o) => o.key)).toEqual(["logs/a.txt", "logs/b.txt"]);
+    expect(page1.isTruncated).toBe(true);
+    expect(page1.nextCursor).toBe("logs/b.txt");
+
+    const page2 = await storageService.listObjectsPage(actor, orgId, bucket.id, {
+      prefix: "logs/",
+      cursor: page1.nextCursor!,
+      limit: 2,
+    });
+    expect(page2.objects.map((o) => o.key)).toEqual(["logs/c.txt"]);
+    expect(page2.isTruncated).toBe(false);
+    expect(page2.nextCursor).toBeNull();
+  });
 });

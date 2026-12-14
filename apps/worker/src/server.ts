@@ -4,12 +4,24 @@ import { parseEnv, workerEnvSchema } from "@buckit/env";
 import { createRuntimeDependencies } from "@buckit/health";
 import { createBuckItInngestClient } from "@buckit/inngest-events";
 import { createLogger } from "@buckit/logger";
+import { UsageMeteringService } from "@buckit/metering";
 import {
+  DefaultGoogleDriveTransport,
+  DefaultS3DataTransport,
   ProviderConnectionService,
+  ProviderCredentialResolver,
   StoragePoolService,
+  assertSafeEndpointUrl,
   type GoogleOAuthConfig,
 } from "@buckit/providers";
-import { BucketStorageService } from "@buckit/storage";
+import {
+  BucketLifecycleService,
+  BucketStorageService,
+  ObjectDataPlaneService,
+  ReconciliationService,
+  StoragePolicyService,
+} from "@buckit/storage";
+import { AlertService, createServiceTelemetry } from "@buckit/telemetry";
 import { createWorkerServer } from "./app.js";
 
 function resolveGoogleOAuthConfig(
@@ -52,14 +64,75 @@ function main(): void {
   });
 
   const prisma = createPrismaClient(deps.pool);
+  const telemetry = createServiceTelemetry({
+    service: env.OTEL_SERVICE_NAME ?? "worker",
+    otlpEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
+  });
+  const alerts = new AlertService({
+    prisma,
+    logger,
+    metrics: telemetry.metrics,
+    webhookUrl: env.ALERT_WEBHOOK_URL,
+    validateWebhookUrl: (url) => {
+      assertSafeEndpointUrl(url, { allowPrivateEndpoints: env.ALLOW_PRIVATE_PROVIDER_ENDPOINTS });
+    },
+  });
   const providerService = new ProviderConnectionService({
     prisma,
     kms,
     logger,
     googleOAuthConfig,
+    allowPrivateEndpoints: env.ALLOW_PRIVATE_PROVIDER_ENDPOINTS,
+    alerts,
+    metrics: telemetry.metrics,
   });
   const poolService = new StoragePoolService({ prisma });
-  const storageService = new BucketStorageService({ prisma });
+  const meteringService = new UsageMeteringService({ prisma });
+  const storageService = new BucketStorageService({ prisma, metering: meteringService });
+  const policyService = new StoragePolicyService({ prisma });
+  const dataPlane = new ObjectDataPlaneService({
+    prisma,
+    policyService,
+    metering: meteringService,
+  });
+  const lifecycleService = new BucketLifecycleService({ prisma, dataPlane });
+  const defaultDriveTransport = new DefaultGoogleDriveTransport({
+    maxRetries: env.PROVIDER_MAX_RETRIES,
+    retryBaseMs: env.PROVIDER_RETRY_BASE_MS,
+    retryMaxMs: env.PROVIDER_RETRY_MAX_MS,
+    requestTimeoutMs: env.PROVIDER_REQUEST_TIMEOUT_MS,
+    metrics: telemetry.metrics,
+  });
+  const credentialResolver = new ProviderCredentialResolver({
+    prisma,
+    kms,
+    googleOAuthConfig,
+    googleTransport: defaultDriveTransport,
+  });
+  const s3DataTransport = new DefaultS3DataTransport({
+    allowPrivateEndpoints: env.ALLOW_PRIVATE_PROVIDER_ENDPOINTS,
+    maxRetries: env.PROVIDER_MAX_RETRIES,
+    retryBaseMs: env.PROVIDER_RETRY_BASE_MS,
+    retryMaxMs: env.PROVIDER_RETRY_MAX_MS,
+    requestTimeoutMs: env.PROVIDER_REQUEST_TIMEOUT_MS,
+    metrics: telemetry.metrics,
+  });
+  const reconciliationService = new ReconciliationService({
+    prisma,
+    dataPlane,
+    storageService,
+    credentialResolver,
+    driveTransport: defaultDriveTransport,
+    s3Transport: s3DataTransport,
+    logger,
+    alerts,
+    metrics: telemetry.metrics,
+    staleUploadTtlMs: env.RECONCILIATION_STALE_UPLOAD_TTL_MS,
+    abandonedMultipartTtlMs: env.RECONCILIATION_ABANDONED_MULTIPART_TTL_MS,
+    maxRetryAttempts: env.PROVIDER_MAX_RETRIES,
+    retryBaseMs: env.PROVIDER_RETRY_BASE_MS,
+    retryMaxMs: env.PROVIDER_RETRY_MAX_MS,
+  });
   const inngest = createBuckItInngestClient({
     appId: env.INNGEST_APP_ID,
     eventKey: env.INNGEST_EVENT_KEY,
@@ -76,6 +149,16 @@ function main(): void {
     providerService,
     poolService,
     storageService,
+    meteringService,
+    lifecycleService,
+    reconciliationService,
+    dataPlane,
+    credentialResolver,
+    driveTransport: defaultDriveTransport,
+    s3Transport: s3DataTransport,
+    telemetry,
+    alerts,
+    prisma,
   });
 
   const shutdown = (signal: string) => {

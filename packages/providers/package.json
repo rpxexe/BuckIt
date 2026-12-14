@@ -21,6 +21,7 @@
     "@buckit/db": "workspace:*",
     "@buckit/identity": "workspace:*",
     "@buckit/logger": "workspace:*",
+    "@buckit/telemetry": "workspace:*",
     "google-auth-library": "^11.4.0",
     "zod": "^4.6.7"
   },

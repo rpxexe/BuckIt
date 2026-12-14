@@ -19,7 +19,9 @@
     "@buckit/db": "workspace:*",
     "@buckit/identity": "workspace:*",
     "@buckit/logger": "workspace:*",
+    "@buckit/metering": "workspace:*",
     "@buckit/providers": "workspace:*",
+    "@buckit/telemetry": "workspace:*",
     "zod": "^4.6.7"
   },
   "devDependencies": {

@@ -42,3 +42,25 @@ export class ObjectPreconditionFailedError extends IdentityError {
     this.uploadOperationId = uploadOperationId;
   }
 }
+
+export type MultipartErrorCode =
+  | "NO_SUCH_UPLOAD"
+  | "INVALID_PART"
+  | "INVALID_PART_ORDER"
+  | "ENTITY_TOO_SMALL"
+  | "INVALID_PART_NUMBER";
+
+export class MultipartUploadError extends IdentityError {
+  readonly details: Record<string, unknown>;
+
+  constructor(
+    code: MultipartErrorCode,
+    message: string,
+    httpStatus = code === "NO_SUCH_UPLOAD" ? 404 : 400,
+    details: Record<string, unknown> = {},
+  ) {
+    super(code, httpStatus, message);
+    this.name = "MultipartUploadError";
+    this.details = details;
+  }
+}

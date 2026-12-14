@@ -1,14 +1,19 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   CryptoError,
   EnvKeyManagementProvider,
   decryptJsonCredential,
+  decryptSigV4DerivationMaterial,
+  deriveSigV4BaseKey,
   encryptJsonCredential,
+  encryptSigV4DerivationMaterial,
   generatePkcePair,
+  generateS3AccessKeyPair,
   parseMasterKeyRing,
   rotateEnvelopeKey,
+  verifyS3SecretVerifierHash,
 } from "./index.js";
 
 const KEY_1 = randomBytes(32).toString("hex");
@@ -89,5 +94,35 @@ describe("@buckit/crypto", () => {
     expect(pkce.codeChallenge).toBe(expectedChallenge);
     expect(pkce.stateHash).toHaveLength(64);
     expect(pkce.stateHash).not.toBe(pkce.state);
+  });
+
+  it("generates S3 access key pairs and protects irreversible SigV4 derivation material", async () => {
+    const kms = EnvKeyManagementProvider.fromConfig(`k1:${KEY_1}`, "k1");
+    const pair = generateS3AccessKeyPair();
+
+    expect(pair.accessKeyId).toMatch(/^BKIA[A-Z2-7]{16}$/);
+    expect(pair.secretAccessKey).toHaveLength(64);
+    expect(pair.secretLast4).toBe(pair.secretAccessKey.slice(-4));
+    expect(verifyS3SecretVerifierHash(pair.secretAccessKey, pair.secretVerifierHash)).toBe(true);
+    expect(verifyS3SecretVerifierHash("wrong-secret", pair.secretVerifierHash)).toBe(false);
+
+    const aad = `s3-access-key:org-1:${pair.accessKeyId}`;
+    const envelope = await encryptSigV4DerivationMaterial(kms, pair.derivationKey, aad);
+    expect(JSON.stringify(envelope)).not.toContain(pair.secretAccessKey);
+
+    const unwrapped = await decryptSigV4DerivationMaterial(kms, envelope, aad);
+    expect(unwrapped.equals(deriveSigV4BaseKey(pair.secretAccessKey))).toBe(true);
+
+    // Verify RFC 2104 equivalence: HMAC-SHA256("AWS4"+secret, date) === HMAC-SHA256(k0, date)
+    const directKDate = createHmac("sha256", `AWS4${pair.secretAccessKey}`)
+      .update("20261213")
+      .digest();
+    const storedKDate = createHmac("sha256", unwrapped).update("20261213").digest();
+    expect(storedKDate.equals(directKDate)).toBe(true);
+
+    // Wrong AAD must fail
+    await expect(
+      decryptSigV4DerivationMaterial(kms, envelope, "s3-access-key:org-2:x"),
+    ).rejects.toThrow(CryptoError);
   });
 });
