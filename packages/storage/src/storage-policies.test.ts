@@ -422,4 +422,213 @@ describe("@buckit/storage policies & transactional placement", () => {
       NotFoundError,
     );
   });
+
+  it("enforces health-aware allocation, explicit FAIL_FAST vs FALLBACK_TO_SECONDARY, and PINNED_PROVIDER guardrails for AWS_S3 / CLOUDFLARE_R2 / MINIO", async () => {
+    const orgId = randomUUID();
+    const projectId = randomUUID();
+    const userId = randomUUID();
+    const now = new Date("2026-12-13T10:00:00Z");
+
+    const awsId = randomUUID();
+    const r2Id = randomUUID();
+    const minioSecondaryId = randomUUID();
+
+    const mock = createStorageMockDb({
+      orgs: [
+        { id: orgId, name: "Org", slug: "org", status: "ACTIVE", createdAt: now, updatedAt: now },
+      ],
+      memberships: [
+        {
+          id: randomUUID(),
+          organizationId: orgId,
+          userId,
+          roleId: "role-OWNER",
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      projects: [
+        {
+          id: projectId,
+          organizationId: orgId,
+          name: "Proj",
+          slug: "proj",
+          description: null,
+          status: "ACTIVE",
+          createdById: userId,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      connections: [
+        createS3Connection({
+          id: awsId,
+          organizationId: orgId,
+          name: "aws-primary",
+          providerType: "AWS_S3",
+          consecutiveFailures: 2, // degraded health history compared to r2
+        }),
+        createS3Connection({
+          id: r2Id,
+          organizationId: orgId,
+          name: "r2-primary",
+          providerType: "CLOUDFLARE_R2",
+          consecutiveFailures: 0,
+        }),
+        createS3Connection({
+          id: minioSecondaryId,
+          organizationId: orgId,
+          name: "minio-secondary",
+          providerType: "MINIO",
+          consecutiveFailures: 0,
+        }),
+      ],
+      nowFn: () => now,
+    });
+
+    const actor = createTestActor(userId);
+    const policyService = new StoragePolicyService({ prisma: mock.prisma });
+    const storageService = new BucketStorageService({ prisma: mock.prisma, policyService });
+
+    // PINNED_PROVIDER rejects FALLBACK_TO_SECONDARY on create or update
+    await expect(
+      policyService.createPolicy(actor, orgId, {
+        name: "Invalid Pinned R2",
+        mode: "PINNED_PROVIDER",
+        pinnedProviderConnectionId: r2Id,
+        failurePolicy: "FALLBACK_TO_SECONDARY",
+      }),
+    ).rejects.toThrow();
+
+    const pinnedAwsPolicy = await policyService.createPolicy(actor, orgId, {
+      name: "Pinned AWS",
+      mode: "PINNED_PROVIDER",
+      pinnedProviderConnectionId: awsId,
+    });
+    expect(pinnedAwsPolicy.failurePolicy).toBe("FAIL_FAST");
+
+    // Health-aware PREFERRED_PROVIDER_GROUP prefers r2 (0 failures) over aws (2 failures) even if aws has higher priority
+    const groupPolicy = await policyService.createPolicy(actor, orgId, {
+      name: "Multi-Cloud Tiered",
+      isDefault: true,
+      mode: "PREFERRED_PROVIDER_GROUP",
+      allocationPolicy: "PRIORITY",
+      failurePolicy: "FAIL_FAST",
+      members: [
+        { providerConnectionId: awsId, priority: 1, isPreferred: true },
+        { providerConnectionId: r2Id, priority: 2, isPreferred: true },
+        { providerConnectionId: minioSecondaryId, priority: 1, isPreferred: false },
+      ],
+    });
+    expect(groupPolicy.failurePolicy).toBe("FAIL_FAST");
+
+    const bucket = await storageService.createBucket(actor, orgId, {
+      name: "phase9-multi-cloud",
+      projectId,
+    });
+
+    const pickHealthy = await storageService.initiateAndReserveUpload(
+      actor,
+      orgId,
+      bucket.id,
+      { key: "obj-r2.bin", expectedBytes: 512 },
+      now,
+    );
+    expect(pickHealthy.selectedConnection.id).toBe(r2Id);
+    expect(pickHealthy.selectedConnection.providerType).toBe("CLOUDFLARE_R2");
+    expect(pickHealthy.usedFallback).toBe(false);
+
+    // Commit object on R2 through valid upload state transitions
+    await storageService.markUploadUploading(actor, orgId, bucket.id, pickHealthy.upload.id);
+    await storageService.markProviderStored(actor, orgId, bucket.id, pickHealthy.upload.id, {
+      remoteFileId: "r2-obj-key",
+      remoteEtag: '"etag-r2-1"',
+      actualBytes: 512,
+    });
+    await storageService.markCommitting(actor, orgId, bucket.id, pickHealthy.upload.id);
+    await storageService.commitUpload(
+      actor,
+      orgId,
+      bucket.id,
+      pickHealthy.upload.id,
+      {
+        actualBytes: 512,
+        etag: '"etag-r2-1"',
+      },
+      now,
+    );
+
+    // Simulate both preferred providers becoming unhealthy/rate-limited
+    await mock.prisma.storageProviderConnection.update({
+      where: { id_organizationId: { id: awsId, organizationId: orgId } },
+      data: { status: "ERROR", lastErrorCode: "NetworkTimeout" },
+    });
+    await mock.prisma.storageProviderConnection.update({
+      where: { id_organizationId: { id: r2Id, organizationId: orgId } },
+      data: { rateLimitedUntil: new Date(now.getTime() + 60_000), status: "DEGRADED" },
+    });
+
+    // Under FAIL_FAST, refuse fallback onto minioSecondaryId
+    await expect(
+      storageService.initiateAndReserveUpload(
+        actor,
+        orgId,
+        bucket.id,
+        { key: "blocked-during-outage.bin", expectedBytes: 256 },
+        now,
+      ),
+    ).rejects.toBeInstanceOf(PlacementError);
+
+    // Switch failurePolicy to FALLBACK_TO_SECONDARY -> falls back to minioSecondaryId without migrating prior R2 object
+    await policyService.updatePolicy(actor, orgId, groupPolicy.id, {
+      failurePolicy: "FALLBACK_TO_SECONDARY",
+    });
+
+    const pickFallback = await storageService.initiateAndReserveUpload(
+      actor,
+      orgId,
+      bucket.id,
+      { key: "obj-minio-fallback.bin", expectedBytes: 256 },
+      now,
+    );
+    expect(pickFallback.selectedConnection.id).toBe(minioSecondaryId);
+    expect(pickFallback.selectedConnection.providerType).toBe("MINIO");
+    expect(pickFallback.usedFallback).toBe(true);
+
+    // Commit fallback object on MinIO
+    await storageService.markUploadUploading(actor, orgId, bucket.id, pickFallback.upload.id);
+    await storageService.markProviderStored(actor, orgId, bucket.id, pickFallback.upload.id, {
+      remoteFileId: "minio-obj-key",
+      remoteEtag: '"etag-minio-1"',
+      actualBytes: 256,
+    });
+    await storageService.markCommitting(actor, orgId, bucket.id, pickFallback.upload.id);
+    await storageService.commitUpload(
+      actor,
+      orgId,
+      bucket.id,
+      pickFallback.upload.id,
+      {
+        actualBytes: 256,
+        etag: '"etag-minio-1"',
+      },
+      now,
+    );
+
+    // Switch bucket default policy to PINNED MINIO; prior R2 object's manifest still points to r2Id untouched!
+    const pinnedMinioPolicy = await policyService.createPolicy(actor, orgId, {
+      name: "Pinned MinIO",
+      mode: "PINNED_PROVIDER",
+      pinnedProviderConnectionId: minioSecondaryId,
+    });
+    await storageService.updateBucket(actor, orgId, bucket.id, {
+      defaultStoragePolicyId: pinnedMinioPolicy.id,
+    });
+
+    const r2Manifest = await storageService.getObject(actor, orgId, bucket.id, "obj-r2.bin");
+    expect(r2Manifest.segments).toHaveLength(1);
+    expect(r2Manifest.segments![0]!.providerConnectionId).toBe(r2Id);
+    expect(r2Manifest.segments![0]!.remoteFileId).toBe("r2-obj-key");
+  });
 });

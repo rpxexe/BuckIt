@@ -431,6 +431,7 @@ function createInMemoryPrismaHarness() {
       emailVerified: true,
       image: null,
       status: "ACTIVE",
+      isPlatformAdmin: false,
       createdAt: now(),
       updatedAt: now(),
     };

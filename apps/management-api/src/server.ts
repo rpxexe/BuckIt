@@ -5,7 +5,26 @@ import { createRuntimeDependencies } from "@buckit/health";
 import { createBuckItAuth } from "@buckit/identity";
 import { createBuckItInngestClient } from "@buckit/inngest-events";
 import { createLogger } from "@buckit/logger";
-import type { GoogleOAuthConfig } from "@buckit/providers";
+import {
+  DefaultGoogleDriveTransport,
+  DefaultS3DataTransport,
+  DefaultS3HealthTransport,
+  ProviderCredentialResolver,
+  assertSafeEndpointUrl,
+  type GoogleOAuthConfig,
+} from "@buckit/providers";
+import {
+  BucketStorageService,
+  ObjectDataPlaneService,
+  ReconciliationService,
+  StoragePolicyService,
+} from "@buckit/storage";
+import {
+  AlertService,
+  RedisRateLimiter,
+  SlidingWindowRateLimiter,
+  createServiceTelemetry,
+} from "@buckit/telemetry";
 import { buildManagementApiApp } from "./app.js";
 
 function resolveGoogleOAuthConfig(
@@ -48,6 +67,76 @@ async function main(): Promise<void> {
   });
 
   const prisma = createPrismaClient(deps.pool);
+  const telemetry = createServiceTelemetry({
+    service: env.OTEL_SERVICE_NAME ?? "management-api",
+    otlpEndpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT,
+  });
+  const alerts = new AlertService({
+    prisma,
+    logger,
+    metrics: telemetry.metrics,
+    webhookUrl: env.ALERT_WEBHOOK_URL,
+    validateWebhookUrl: (url) => {
+      assertSafeEndpointUrl(url, { allowPrivateEndpoints: env.ALLOW_PRIVATE_PROVIDER_ENDPOINTS });
+    },
+  });
+  const rateLimiter = env.RATE_LIMIT_ENABLED
+    ? deps.rateLimitRedis
+      ? new RedisRateLimiter({
+          redis: deps.rateLimitRedis,
+          windowMs: env.RATE_LIMIT_WINDOW_MS,
+          maxRequests: env.RATE_LIMIT_MAX_REQUESTS,
+          keyPrefix: "buckit:rl:api",
+        })
+      : new SlidingWindowRateLimiter({
+          windowMs: env.RATE_LIMIT_WINDOW_MS,
+          maxRequests: env.RATE_LIMIT_MAX_REQUESTS,
+        })
+    : undefined;
+  const googleTransport = new DefaultGoogleDriveTransport({
+    maxRetries: env.PROVIDER_MAX_RETRIES,
+    retryBaseMs: env.PROVIDER_RETRY_BASE_MS,
+    retryMaxMs: env.PROVIDER_RETRY_MAX_MS,
+    requestTimeoutMs: env.PROVIDER_REQUEST_TIMEOUT_MS,
+    metrics: telemetry.metrics,
+  });
+  const s3HealthTransport = new DefaultS3HealthTransport({
+    allowPrivateEndpoints: env.ALLOW_PRIVATE_PROVIDER_ENDPOINTS,
+    maxRetries: env.PROVIDER_MAX_RETRIES,
+    retryBaseMs: env.PROVIDER_RETRY_BASE_MS,
+    retryMaxMs: env.PROVIDER_RETRY_MAX_MS,
+    requestTimeoutMs: env.PROVIDER_REQUEST_TIMEOUT_MS,
+    metrics: telemetry.metrics,
+  });
+  const s3DataTransport = new DefaultS3DataTransport({
+    allowPrivateEndpoints: env.ALLOW_PRIVATE_PROVIDER_ENDPOINTS,
+    maxRetries: env.PROVIDER_MAX_RETRIES,
+    retryBaseMs: env.PROVIDER_RETRY_BASE_MS,
+    retryMaxMs: env.PROVIDER_RETRY_MAX_MS,
+    requestTimeoutMs: env.PROVIDER_REQUEST_TIMEOUT_MS,
+    metrics: telemetry.metrics,
+  });
+  const storageService = new BucketStorageService({ prisma });
+  const policyService = new StoragePolicyService({ prisma });
+  const dataPlane = new ObjectDataPlaneService({ prisma, policyService });
+  const credentialResolver = new ProviderCredentialResolver({
+    prisma,
+    kms,
+    googleOAuthConfig,
+    googleTransport,
+  });
+  const reconciliationService = new ReconciliationService({
+    prisma,
+    dataPlane,
+    storageService,
+    credentialResolver,
+    driveTransport: googleTransport,
+    s3Transport: s3DataTransport,
+    logger,
+    alerts,
+    metrics: telemetry.metrics,
+  });
+
   const inngest = createBuckItInngestClient({
     appId: env.INNGEST_APP_ID,
     eventKey: env.INNGEST_EVENT_KEY,
@@ -72,8 +161,16 @@ async function main(): Promise<void> {
     auth,
     kms,
     googleOAuthConfig,
+    googleTransport,
+    s3Transport: s3HealthTransport,
     inngest,
     trustedOrigins: env.TRUSTED_ORIGINS,
+    reconciliationService,
+    storageService,
+    rateLimiter,
+    telemetry,
+    alerts,
+    allowPrivateProviderEndpoints: env.ALLOW_PRIVATE_PROVIDER_ENDPOINTS,
     onClose: async () => {
       await prisma.$disconnect();
       await deps.close();

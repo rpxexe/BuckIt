@@ -66,6 +66,18 @@ export const listAuditEventsQuerySchema = z.object({
   action: z.string().trim().min(1).max(100).optional(),
 });
 
+export const createS3AccessKeyInputSchema = z.object({
+  name: z.string().trim().min(2, "Key name must be at least 2 characters").max(80),
+  description: z.string().trim().max(500).nullable().optional(),
+  projectId: uuidSchema.nullable().optional(),
+  roleKey: roleKeySchema.default("MEMBER"),
+  expiresAt: z.coerce
+    .date()
+    .refine((d) => d.getTime() > Date.now(), "expiresAt must be in the future")
+    .nullable()
+    .optional(),
+});
+
 export type CreateOrganizationInput = z.infer<typeof createOrganizationInputSchema>;
 export type UpdateOrganizationInput = z.infer<typeof updateOrganizationInputSchema>;
 export type AddMemberInput = z.infer<typeof addMemberInputSchema>;
@@ -73,6 +85,7 @@ export type UpdateMemberRoleInput = z.infer<typeof updateMemberRoleInputSchema>;
 export type CreateProjectInput = z.infer<typeof createProjectInputSchema>;
 export type UpdateProjectInput = z.infer<typeof updateProjectInputSchema>;
 export type ListAuditEventsQuery = z.infer<typeof listAuditEventsQuerySchema>;
+export type CreateS3AccessKeyInput = z.infer<typeof createS3AccessKeyInputSchema>;
 
 export function validateInput<TSchema extends z.ZodType>(
   schema: TSchema,

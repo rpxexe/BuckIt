@@ -18,6 +18,7 @@
   "dependencies": {
     "@buckit/db": "workspace:*",
     "@buckit/logger": "workspace:*",
+    "@buckit/telemetry": "workspace:*",
     "ioredis": "^6.1.1"
   },
   "devDependencies": {

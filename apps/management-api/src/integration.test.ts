@@ -796,5 +796,154 @@ describe.skipIf(!testDatabaseUrl)("management-api PostgreSQL + better-auth integ
       headers: { cookie: bobCookie },
     });
     expect(bobBucketRes.statusCode).toBe(403);
+
+    // 10. Phase 11 usage metering, plan quotas, billing adapters, and reconciliation routes
+    const adaptersRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/billing/adapters",
+      headers: { cookie: aliceCookie2 },
+    });
+    expect(adaptersRes.statusCode).toBe(200);
+    expect(
+      adaptersRes
+        .json<{ adapters: Array<{ providerKey: string }> }>()
+        .adapters.map((a) => a.providerKey),
+    ).toEqual(expect.arrayContaining(["none", "manual"]));
+
+    // Non-platform-admin rejected on admin plan creation
+    const blockedPlanCreate = await app.inject({
+      method: "POST",
+      url: "/api/v1/admin/plans",
+      headers: { cookie: aliceCookie2 },
+      payload: { slug: `it-plan-${suffix}`, name: "Blocked Plan" },
+    });
+    expect(blockedPlanCreate.statusCode).toBe(403);
+
+    // Promote Alice to platform admin & create a tight quota plan
+    await prisma.user.update({
+      where: { email: aliceEmail },
+      data: { isPlatformAdmin: true },
+    });
+
+    const createPlanRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/admin/plans",
+      headers: { cookie: aliceCookie2 },
+      payload: {
+        slug: `it-plan-${suffix}`,
+        name: "Integration Tight Plan",
+        isPublic: true,
+        maxStorageBytes: "50000",
+        maxBuckets: 1,
+        maxProviderConnections: 4,
+        maxAccessKeys: 1,
+        hardQuotaEnforcement: true,
+      },
+    });
+    expect(createPlanRes.statusCode).toBe(201);
+    const createdPlanId = createPlanRes.json<{ plan: { id: string } }>().plan.id;
+
+    try {
+      const assignRes = await app.inject({
+        method: "PUT",
+        url: `/api/v1/admin/orgs/${orgAId}/plan`,
+        headers: { cookie: aliceCookie2 },
+        payload: {
+          planId: createdPlanId,
+          billingAdapterKey: "manual",
+        },
+      });
+      expect(assignRes.statusCode).toBe(200);
+      expect(assignRes.json()).toMatchObject({
+        plan: {
+          planId: createdPlanId,
+          billingAdapterKey: "manual",
+          maxBuckets: 1,
+          maxAccessKeys: 1,
+        },
+      });
+
+      const orgProjRes = await app.inject({
+        method: "GET",
+        url: `/api/v1/orgs/${orgAId}/projects`,
+        headers: { cookie: aliceCookie2 },
+      });
+      const firstProjId = orgProjRes.json<{ projects: Array<{ id: string }> }>().projects[0]!.id;
+
+      // Second bucket creation blocked because bucketId already exists (maxBuckets = 1)
+      const blockedBucketRes = await app.inject({
+        method: "POST",
+        url: `/api/v1/orgs/${orgAId}/buckets`,
+        headers: { cookie: aliceCookie2 },
+        payload: { projectId: firstProjId, name: `quota-blocked-${suffix}` },
+      });
+      expect(blockedBucketRes.statusCode).toBe(403);
+      expect(blockedBucketRes.json()).toMatchObject({ error: "PLAN_QUOTA_EXCEEDED" });
+
+      // First access key succeeds, second access key blocked (maxAccessKeys = 1)
+      const firstKeyRes = await app.inject({
+        method: "POST",
+        url: `/api/v1/orgs/${orgAId}/access-keys`,
+        headers: { cookie: aliceCookie2 },
+        payload: { name: "Quota Key 1", permissions: ["READ"] },
+      });
+      expect(firstKeyRes.statusCode).toBe(201);
+
+      const secondKeyRes = await app.inject({
+        method: "POST",
+        url: `/api/v1/orgs/${orgAId}/access-keys`,
+        headers: { cookie: aliceCookie2 },
+        payload: { name: "Quota Key 2", permissions: ["READ"] },
+      });
+      expect(secondKeyRes.statusCode).toBe(403);
+      expect(secondKeyRes.json()).toMatchObject({ error: "PLAN_QUOTA_EXCEEDED" });
+
+      // Usage views + reconciliation autoRepair syncs OrganizationUsageState to manifest (2000B stored, 600B reserved)
+      const reconRes = await app.inject({
+        method: "POST",
+        url: `/api/v1/orgs/${orgAId}/usage/reconcile`,
+        headers: { cookie: aliceCookie2 },
+        payload: { granularity: "DAILY", autoRepair: true },
+      });
+      expect(reconRes.statusCode).toBe(200);
+      expect(reconRes.json()).toMatchObject({
+        report: {
+          healthy: true,
+          manifestLogicalStoredBytes: "2000",
+          manifestReservedBytes: "600",
+          stateLogicalStoredBytes: "2000",
+          stateReservedBytes: "600",
+        },
+      });
+
+      const usageSummaryRes = await app.inject({
+        method: "GET",
+        url: `/api/v1/orgs/${orgAId}/usage`,
+        headers: { cookie: aliceCookie2 },
+      });
+      expect(usageSummaryRes.statusCode).toBe(200);
+      expect(usageSummaryRes.json()).toMatchObject({
+        usageState: { logicalStoredBytes: "2000", reservedBytes: "600" },
+        counts: { buckets: 1, accessKeys: 1 },
+      });
+
+      const eventsRes = await app.inject({
+        method: "GET",
+        url: `/api/v1/orgs/${orgAId}/usage/events`,
+        headers: { cookie: aliceCookie2 },
+      });
+      expect(eventsRes.statusCode).toBe(200);
+      expect(eventsRes.json<{ events: unknown[] }>().events.length).toBeGreaterThanOrEqual(1);
+
+      const aggsRes = await app.inject({
+        method: "GET",
+        url: `/api/v1/orgs/${orgAId}/usage/aggregates?granularity=DAILY`,
+        headers: { cookie: aliceCookie2 },
+      });
+      expect(aggsRes.statusCode).toBe(200);
+    } finally {
+      await prisma.organizationPlanAssignment.deleteMany({ where: { organizationId: orgAId } });
+      await prisma.plan.deleteMany({ where: { id: createdPlanId } });
+    }
   }, 30_000);
 });

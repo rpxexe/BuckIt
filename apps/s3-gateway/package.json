@@ -9,15 +9,25 @@
     "start": "node dist/server.js",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:20gb": "node -e \"const { spawnSync } = require('node:child_process'); const r = spawnSync('npx', ['vitest', 'run', 'src/multipart-manifests.integration.test.ts'], { stdio: 'inherit', shell: true, env: { ...process.env, BUCKIT_RUN_20GB_TEST: '1' } }); process.exit(r.status ?? 1);\""
   },
   "dependencies": {
+    "@buckit/crypto": "workspace:*",
     "@buckit/db": "workspace:*",
     "@buckit/env": "workspace:*",
     "@buckit/health": "workspace:*",
-    "@buckit/logger": "workspace:*"
+    "@buckit/identity": "workspace:*",
+    "@buckit/logger": "workspace:*",
+    "@buckit/metering": "workspace:*",
+    "@buckit/providers": "workspace:*",
+    "@buckit/s3-protocol": "workspace:*",
+    "@buckit/storage": "workspace:*",
+    "@buckit/telemetry": "workspace:*"
   },
   "devDependencies": {
+    "@aws-sdk/client-s3": "^3.1189.0",
+    "@aws-sdk/s3-request-presigner": "3.1189.0",
     "@buckit/config": "workspace:*",
     "@types/node": "^24.10.0",
     "eslint": "^9.39.5",

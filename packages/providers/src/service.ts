@@ -33,7 +33,11 @@ import {
   type AuthenticatedActor,
 } from "@buckit/identity";
 import { redactStringSecrets, type BuckItLogger } from "@buckit/logger";
+import type { AlertService, TelemetryRegistry } from "@buckit/telemetry";
+import { ValidationError } from "@buckit/identity";
 import { z } from "zod";
+import { AwsS3ProviderAdapter } from "./adapters/aws-s3.js";
+import { CloudflareR2ProviderAdapter } from "./adapters/cloudflare-r2.js";
 import {
   GOOGLE_DRIVE_OAUTH_SCOPES,
   GoogleDriveProviderAdapter,
@@ -42,12 +46,32 @@ import {
   type GoogleDriveTransport,
   type GoogleOAuthConfig,
 } from "./adapters/google-drive.js";
-import { S3CompatibleProviderAdapter, type S3HealthTransport } from "./adapters/s3-compatible.js";
-import { PROVIDER_CAPABILITIES, type ProviderCapabilities } from "./contract.js";
+import { MinioProviderAdapter } from "./adapters/minio.js";
+import {
+  S3CompatibleProviderAdapter,
+  type BaseS3ProviderAdapter,
+  type S3HealthTransport,
+} from "./adapters/s3-compatible.js";
+import {
+  PROVIDER_CAPABILITIES,
+  isS3ProviderType,
+  type ProviderCapabilities,
+  type S3ProviderType,
+} from "./contract.js";
 import { DEFAULT_QUOTA_STALE_AFTER_SECONDS, evaluateQuotaSnapshot } from "./quota.js";
 import { ProviderConnectionRepository, ProviderOAuthStateRepository } from "./repository.js";
 import {
+  SsrfBlockedError,
+  resolveAndValidateEndpointHost,
+  type DnsLookupFn,
+} from "./ssrf.js";
+import {
+  buildAwsS3Endpoint,
+  buildCloudflareR2Endpoint,
   completeGoogleDriveOAuthInputSchema,
+  createAwsS3InputSchema,
+  createCloudflareR2InputSchema,
+  createMinioInputSchema,
   createS3CompatibleInputSchema,
   googleDriveCredentialsSchema,
   googleDrivePublicConfigSchema,
@@ -56,6 +80,7 @@ import {
   s3PublicConfigSchema,
   startGoogleDriveOAuthInputSchema,
   validateProviderInput,
+  type S3ChecksumMode,
 } from "./schemas.js";
 
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
@@ -191,6 +216,10 @@ export interface ProviderConnectionServiceDeps {
   membershipRepo?: MembershipRepository | undefined;
   projectRepo?: ProjectRepository | undefined;
   auditRepo?: AuditEventRepository | undefined;
+  allowPrivateEndpoints?: boolean | undefined;
+  dnsLookup?: DnsLookupFn | undefined;
+  alerts?: AlertService | undefined;
+  metrics?: TelemetryRegistry | undefined;
 }
 
 export class ProviderConnectionService {
@@ -200,12 +229,16 @@ export class ProviderConnectionService {
   private readonly googleOAuthConfig: GoogleOAuthConfig | undefined;
   private readonly googleAdapter: GoogleDriveProviderAdapter;
   private readonly googleTransport: GoogleDriveTransport | undefined;
-  private readonly s3Adapter: S3CompatibleProviderAdapter;
+  private readonly s3Adapters: Readonly<Record<S3ProviderType, BaseS3ProviderAdapter>>;
   private readonly connectionRepo: ProviderConnectionRepository;
   private readonly oauthStateRepo: ProviderOAuthStateRepository;
   private readonly membershipRepo: MembershipRepository;
   private readonly projectRepo: ProjectRepository;
   private readonly auditRepo: AuditEventRepository;
+  private readonly allowPrivateEndpoints: boolean;
+  private readonly dnsLookup?: DnsLookupFn | undefined;
+  private readonly alerts?: AlertService | undefined;
+  private readonly metrics?: TelemetryRegistry | undefined;
 
   constructor(deps: ProviderConnectionServiceDeps) {
     this.prisma = deps.prisma;
@@ -214,12 +247,21 @@ export class ProviderConnectionService {
     this.googleOAuthConfig = deps.googleOAuthConfig;
     this.googleTransport = deps.googleTransport;
     this.googleAdapter = new GoogleDriveProviderAdapter(deps.googleTransport);
-    this.s3Adapter = new S3CompatibleProviderAdapter(deps.s3Transport);
+    this.s3Adapters = {
+      S3_COMPATIBLE: new S3CompatibleProviderAdapter(deps.s3Transport),
+      AWS_S3: new AwsS3ProviderAdapter(deps.s3Transport),
+      CLOUDFLARE_R2: new CloudflareR2ProviderAdapter(deps.s3Transport),
+      MINIO: new MinioProviderAdapter(deps.s3Transport),
+    };
     this.connectionRepo = deps.connectionRepo ?? new ProviderConnectionRepository();
     this.oauthStateRepo = deps.oauthStateRepo ?? new ProviderOAuthStateRepository();
     this.membershipRepo = deps.membershipRepo ?? new MembershipRepository();
     this.projectRepo = deps.projectRepo ?? new ProjectRepository();
     this.auditRepo = deps.auditRepo ?? new AuditEventRepository();
+    this.allowPrivateEndpoints = deps.allowPrivateEndpoints ?? false;
+    this.dnsLookup = deps.dnsLookup;
+    this.alerts = deps.alerts;
+    this.metrics = deps.metrics;
   }
 
   private requireGoogleOAuth(): {
@@ -295,6 +337,100 @@ export class ProviderConnectionService {
     rawInput: unknown,
   ): Promise<SanitizedProviderConnection> {
     const input = validateProviderInput(createS3CompatibleInputSchema, rawInput);
+    return this.createS3FamilyConnection("S3_COMPATIBLE", actor, organizationId, {
+      name: input.name,
+      projectId: input.projectId,
+      endpoint: input.endpoint,
+      region: input.region,
+      bucket: input.bucket,
+      forcePathStyle: input.forcePathStyle,
+      accessKeyId: input.accessKeyId,
+      secretAccessKey: input.secretAccessKey,
+      checksumMode: input.checksumMode,
+      verifyOnCreate: input.verifyOnCreate,
+    });
+  }
+
+  async createAwsS3Connection(
+    actor: AuthenticatedActor,
+    organizationId: string,
+    rawInput: unknown,
+  ): Promise<SanitizedProviderConnection> {
+    const input = validateProviderInput(createAwsS3InputSchema, rawInput);
+    return this.createS3FamilyConnection("AWS_S3", actor, organizationId, {
+      name: input.name,
+      projectId: input.projectId,
+      endpoint: input.endpoint ?? buildAwsS3Endpoint(input.region),
+      region: input.region,
+      bucket: input.bucket,
+      forcePathStyle: input.forcePathStyle,
+      accessKeyId: input.accessKeyId,
+      secretAccessKey: input.secretAccessKey,
+      checksumMode: input.checksumMode,
+      verifyOnCreate: input.verifyOnCreate,
+    });
+  }
+
+  async createCloudflareR2Connection(
+    actor: AuthenticatedActor,
+    organizationId: string,
+    rawInput: unknown,
+  ): Promise<SanitizedProviderConnection> {
+    const input = validateProviderInput(createCloudflareR2InputSchema, rawInput);
+    const endpoint = input.endpoint ?? buildCloudflareR2Endpoint(input.accountId!);
+    return this.createS3FamilyConnection("CLOUDFLARE_R2", actor, organizationId, {
+      name: input.name,
+      projectId: input.projectId,
+      endpoint,
+      region: input.region,
+      bucket: input.bucket,
+      forcePathStyle: input.forcePathStyle,
+      accessKeyId: input.accessKeyId,
+      secretAccessKey: input.secretAccessKey,
+      accountId: input.accountId,
+      checksumMode: input.checksumMode,
+      verifyOnCreate: input.verifyOnCreate,
+    });
+  }
+
+  async createMinioConnection(
+    actor: AuthenticatedActor,
+    organizationId: string,
+    rawInput: unknown,
+  ): Promise<SanitizedProviderConnection> {
+    const input = validateProviderInput(createMinioInputSchema, rawInput);
+    return this.createS3FamilyConnection("MINIO", actor, organizationId, {
+      name: input.name,
+      projectId: input.projectId,
+      endpoint: input.endpoint,
+      region: input.region,
+      bucket: input.bucket,
+      forcePathStyle: input.forcePathStyle,
+      accessKeyId: input.accessKeyId,
+      secretAccessKey: input.secretAccessKey,
+      checksumMode: input.checksumMode,
+      verifyOnCreate: input.verifyOnCreate,
+    });
+  }
+
+  private async createS3FamilyConnection(
+    providerType: S3ProviderType,
+    actor: AuthenticatedActor,
+    organizationId: string,
+    input: {
+      name: string;
+      projectId?: string | null | undefined;
+      endpoint: string;
+      region: string;
+      bucket: string;
+      forcePathStyle: boolean;
+      accessKeyId: string;
+      secretAccessKey: string;
+      accountId?: string | undefined;
+      checksumMode?: S3ChecksumMode | undefined;
+      verifyOnCreate: boolean;
+    },
+  ): Promise<SanitizedProviderConnection> {
     const context = await requireActiveOrgMembership(
       this.prisma,
       this.membershipRepo,
@@ -313,27 +449,64 @@ export class ProviderConnectionService {
       bucket: input.bucket,
       forcePathStyle: input.forcePathStyle,
       accessKeyIdPreview: maskSecretPreview(input.accessKeyId),
+      ...(input.accountId !== undefined ? { accountId: input.accountId } : {}),
+      ...(input.checksumMode !== undefined ? { checksumMode: input.checksumMode } : {}),
     });
     const credentials = s3CredentialsSchema.parse({
       accessKeyId: input.accessKeyId,
       secretAccessKey: input.secretAccessKey,
     });
 
+    try {
+      await resolveAndValidateEndpointHost(publicConfig.endpoint, {
+        allowPrivateEndpoints: this.allowPrivateEndpoints,
+        dnsLookup: this.dnsLookup,
+      });
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        this.metrics?.incCounter("buckit_ssrf_blocked_total", "SSRF endpoint blocks", 1, {
+          providerType,
+        });
+        await this.alerts?.emitAlert({
+          organizationId: context.organizationId,
+          severity: "WARNING",
+          category: "SSRF_BLOCKED",
+          title: "Blocked unsafe provider endpoint URL",
+          message: err.message,
+          sourceService: "providers",
+          dedupeKey: `ssrf:${context.organizationId}:${err.hostname}`,
+          metadata: { providerType, hostname: err.hostname },
+        });
+        throw new ValidationError(
+          [{ path: "endpoint", message: err.message }],
+          "Provider endpoint blocked by SSRF protection",
+        );
+      }
+      throw err;
+    }
+
     let status: ProviderConnectionStatus = "CONNECTED";
     let lastHealthCheckAt: Date | null = null;
     let lastHealthStatus: string | null = null;
     let lastErrorCode: string | null = null;
     let lastErrorMessage: string | null = null;
+    let consecutiveFailures = 0;
+    let rateLimitedUntil: Date | null = null;
 
     if (input.verifyOnCreate) {
-      const health = await this.s3Adapter.checkHealth({
+      const health = await this.s3Adapters[providerType].checkHealth({
         config: publicConfig,
         credentials,
       });
       lastHealthCheckAt = health.checkedAt;
       lastHealthStatus = health.healthy ? "ok" : "error";
       if (!health.healthy) {
-        status = "ERROR";
+        status = health.status;
+        consecutiveFailures = 1;
+        rateLimitedUntil =
+          health.status === "DEGRADED" && health.retryAfterSeconds !== undefined
+            ? new Date(health.checkedAt.getTime() + health.retryAfterSeconds * 1000)
+            : null;
         lastErrorCode = health.errorCode ?? "S3_HEALTH_CHECK_FAILED";
         lastErrorMessage = health.errorMessage ?? "Connection health check failed";
       }
@@ -352,7 +525,7 @@ export class ProviderConnectionService {
           id: connectionId,
           projectId,
           name: input.name,
-          providerType: "S3_COMPATIBLE",
+          providerType,
           status,
           publicConfig: publicConfig,
           credentialsEncrypted: envelope,
@@ -361,6 +534,8 @@ export class ProviderConnectionService {
           lastHealthStatus,
           lastErrorCode,
           lastErrorMessage,
+          rateLimitedUntil,
+          consecutiveFailures,
           createdById: actor.userId,
         });
 
@@ -371,11 +546,12 @@ export class ProviderConnectionService {
           targetType: "storage_provider_connection",
           targetId: row.id,
           metadata: {
-            providerType: "S3_COMPATIBLE",
+            providerType,
             name: row.name,
             endpoint: publicConfig.endpoint,
             bucket: publicConfig.bucket,
             region: publicConfig.region,
+            forcePathStyle: publicConfig.forcePathStyle,
             status: row.status,
             encryptionKeyId: envelope.keyId,
           },
@@ -706,6 +882,19 @@ export class ProviderConnectionService {
         });
       });
 
+      if (isRevoked) {
+        await this.alerts?.emitAlert({
+          organizationId: row.organizationId,
+          severity: "CRITICAL",
+          category: "OAUTH_REVOKED",
+          title: "Google Drive OAuth authorization revoked",
+          message: `Connection ${row.id} (${row.name}) requires re-authorization (${code}).`,
+          sourceService: "providers",
+          dedupeKey: `oauth-revoked:${row.id}`,
+          metadata: { connectionId: row.id, providerType: row.providerType, errorCode: code },
+        });
+      }
+
       if (error instanceof GoogleDriveTransportError) {
         throw new ProviderOperationError(
           error.code,
@@ -821,6 +1010,23 @@ export class ProviderConnectionService {
 
       return updated;
     });
+
+    if (isAuthError) {
+      await this.alerts?.emitAlert({
+        organizationId: activeRow.organizationId,
+        severity: "CRITICAL",
+        category: "OAUTH_REVOKED",
+        title: "Google Drive OAuth token rejected",
+        message: `Connection ${activeRow.id} (${activeRow.name}) failed health check with ${health.errorCode}.`,
+        sourceService: "providers",
+        dedupeKey: `oauth-revoked:${activeRow.id}`,
+        metadata: {
+          connectionId: activeRow.id,
+          providerType: activeRow.providerType,
+          errorCode: health.errorCode,
+        },
+      });
+    }
 
     return { saved, health };
   }
@@ -969,8 +1175,13 @@ export class ProviderConnectionService {
       };
     }
 
-    // S3_COMPATIBLE
+    if (!isS3ProviderType(row.providerType)) {
+      const unsupportedType: string = row.providerType;
+      throw new ProviderConfigurationError(`Unsupported provider type: ${unsupportedType}`);
+    }
+
     const s3Row = row;
+    const providerType = row.providerType;
     const aad = connectionAad(s3Row.organizationId, s3Row.id);
     const publicConfig = s3PublicConfigSchema.parse(s3Row.publicConfig);
     const creds = await decryptJsonCredential(
@@ -979,14 +1190,23 @@ export class ProviderConnectionService {
       aad,
       s3CredentialsSchema,
     );
-    const health = await this.s3Adapter.checkHealth({
+    const health = await this.s3Adapters[providerType].checkHealth({
       config: publicConfig,
       credentials: creds,
     });
+    const nextFailures = health.healthy ? 0 : s3Row.consecutiveFailures + 1;
+    const rateLimitedUntil =
+      health.status === "DEGRADED" && health.retryAfterSeconds !== undefined
+        ? new Date(health.checkedAt.getTime() + health.retryAfterSeconds * 1000)
+        : health.healthy
+          ? null
+          : s3Row.rateLimitedUntil;
 
     const saved = await runInTransaction(this.prisma, async (tx) => {
       const updated = await this.connectionRepo.update(tx, s3Row.organizationId, s3Row.id, {
         status: health.status,
+        consecutiveFailures: nextFailures,
+        rateLimitedUntil,
         lastHealthCheckAt: health.checkedAt,
         lastHealthStatus: health.healthy ? "ok" : "error",
         lastErrorCode: health.errorCode ?? null,
@@ -1004,6 +1224,7 @@ export class ProviderConnectionService {
           healthy: health.healthy,
           latencyMs: health.latencyMs,
           errorCode: health.errorCode ?? null,
+          retryAfterSeconds: health.retryAfterSeconds ?? null,
         },
       });
 

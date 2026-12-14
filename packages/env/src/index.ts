@@ -183,6 +183,26 @@ export const inngestEnvSchema = z.object({
   ),
 });
 
+export const observabilityAndLimitsEnvSchema = z.object({
+  OTEL_SERVICE_NAME: z.preprocess(emptyToUndefined, z.string().trim().min(1).max(64).optional()),
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.preprocess(
+    emptyToUndefined,
+    z.string().url("OTEL_EXPORTER_OTLP_ENDPOINT must be a valid URL").optional(),
+  ),
+  ALERT_WEBHOOK_URL: z.preprocess(
+    emptyToUndefined,
+    z.string().url("ALERT_WEBHOOK_URL must be a valid URL").optional(),
+  ),
+  RATE_LIMIT_ENABLED: booleanStringSchema(true),
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).max(3600000).default(60000),
+  RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().min(1).max(1000000).default(1200),
+  ALLOW_PRIVATE_PROVIDER_ENDPOINTS: booleanStringSchema(false),
+  PROVIDER_MAX_RETRIES: z.coerce.number().int().min(1).max(10).default(3),
+  PROVIDER_RETRY_BASE_MS: z.coerce.number().int().min(10).max(30000).default(150),
+  PROVIDER_RETRY_MAX_MS: z.coerce.number().int().min(50).max(60000).default(5000),
+  PROVIDER_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(500).max(600000).default(30000),
+});
+
 export const managementApiEnvSchema = baseServiceEnvSchema
   .merge(createHttpServerEnvSchema(3001))
   .merge(databaseEnvSchema)
@@ -191,12 +211,92 @@ export const managementApiEnvSchema = baseServiceEnvSchema
   .merge(providerEncryptionBaseSchema)
   .merge(googleOAuthEnvSchema)
   .merge(inngestEnvSchema)
+  .merge(observabilityAndLimitsEnvSchema)
   .superRefine(validateEncryptionKeyRing);
+
+export const s3GatewayProtocolEnvSchema = z.object({
+  S3_REGION: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(/^[a-z0-9-]+$/, "S3_REGION must use lowercase alphanumeric characters and hyphens")
+    .default("us-east-1"),
+  S3_MAX_CLOCK_SKEW_SECONDS: z.coerce.number().int().min(1).max(86400).default(900),
+  S3_ALLOW_UNSIGNED_PAYLOAD: booleanStringSchema(true),
+  S3_ALLOW_STREAMING_PAYLOAD: booleanStringSchema(true),
+  S3_DRIVE_SEGMENT_SIZE_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1024)
+    .max(512 * 1024 * 1024)
+    .default(16 * 1024 * 1024),
+  S3_PART_SIZE_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1024)
+    .max(512 * 1024 * 1024)
+    .default(8 * 1024 * 1024),
+  S3_MIN_MULTIPART_PART_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(512 * 1024 * 1024)
+    .default(5 * 1024 * 1024),
+  S3_MAX_OBJECT_SIZE_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1024)
+    .max(5 * 1024 * 1024 * 1024 * 1024)
+    .default(5 * 1024 * 1024 * 1024),
+  S3_MAX_PART_SIZE_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1024)
+    .max(5 * 1024 * 1024 * 1024)
+    .default(512 * 1024 * 1024),
+  S3_MAX_MULTIPART_PARTS: z.coerce.number().int().min(1).max(10000).default(10000),
+  S3_UPLOAD_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(2),
+  CREDENTIALS_ENCRYPTION_KEYS: z.preprocess(emptyToUndefined, z.string().trim().min(1).optional()),
+  CREDENTIALS_ACTIVE_KEY_ID: z.preprocess(
+    emptyToUndefined,
+    z
+      .string()
+      .trim()
+      .regex(/^[a-zA-Z0-9_-]{1,32}$/, "CREDENTIALS_ACTIVE_KEY_ID must be 1-32 [a-zA-Z0-9_-]")
+      .optional(),
+  ),
+});
 
 export const s3GatewayEnvSchema = baseServiceEnvSchema
   .merge(createHttpServerEnvSchema(3002))
   .merge(databaseEnvSchema)
-  .merge(redisEnvSchema);
+  .merge(redisEnvSchema)
+  .merge(googleOAuthEnvSchema)
+  .merge(observabilityAndLimitsEnvSchema)
+  .merge(s3GatewayProtocolEnvSchema)
+  .superRefine((data, ctx) => {
+    const hasKeys = data.CREDENTIALS_ENCRYPTION_KEYS !== undefined;
+    const hasActiveId = data.CREDENTIALS_ACTIVE_KEY_ID !== undefined;
+    if (hasKeys !== hasActiveId) {
+      ctx.addIssue({
+        code: "custom",
+        path: [hasKeys ? "CREDENTIALS_ACTIVE_KEY_ID" : "CREDENTIALS_ENCRYPTION_KEYS"],
+        message:
+          "CREDENTIALS_ENCRYPTION_KEYS and CREDENTIALS_ACTIVE_KEY_ID must both be set when configuring encryption",
+      });
+      return;
+    }
+    if (hasKeys && hasActiveId) {
+      validateEncryptionKeyRing(
+        {
+          CREDENTIALS_ENCRYPTION_KEYS: data.CREDENTIALS_ENCRYPTION_KEYS!,
+          CREDENTIALS_ACTIVE_KEY_ID: data.CREDENTIALS_ACTIVE_KEY_ID!,
+        },
+        ctx,
+      );
+    }
+  });
 
 export const workerEnvSchema = baseServiceEnvSchema
   .merge(createHttpServerEnvSchema(3003))
@@ -205,6 +305,21 @@ export const workerEnvSchema = baseServiceEnvSchema
   .merge(providerEncryptionBaseSchema)
   .merge(googleOAuthEnvSchema)
   .merge(inngestEnvSchema)
+  .merge(observabilityAndLimitsEnvSchema)
+  .extend({
+    RECONCILIATION_STALE_UPLOAD_TTL_MS: z.coerce
+      .number()
+      .int()
+      .min(60_000)
+      .max(7 * 24 * 60 * 60 * 1000)
+      .default(15 * 60 * 1000),
+    RECONCILIATION_ABANDONED_MULTIPART_TTL_MS: z.coerce
+      .number()
+      .int()
+      .min(60_000)
+      .max(30 * 24 * 60 * 60 * 1000)
+      .default(24 * 60 * 60 * 1000),
+  })
   .superRefine(validateEncryptionKeyRing);
 
 export const dashboardEnvSchema = baseServiceEnvSchema

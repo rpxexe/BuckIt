@@ -1,0 +1,141 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: s3-gateway-pdb
+  namespace: buckit
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: s3-gateway
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: management-api-pdb
+  namespace: buckit
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: management-api
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: s3-gateway-hpa
+  namespace: buckit
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: s3-gateway
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: buckit-ingress
+  namespace: buckit
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  tls:
+    - hosts:
+        - s3.storage.example.com
+        - api.storage.example.com
+        - app.storage.example.com
+      secretName: buckit-tls
+  rules:
+    - host: s3.storage.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: s3-gateway
+                port:
+                  number: 3002
+    - host: api.storage.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: management-api
+                port:
+                  number: 3001
+    - host: app.storage.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: dashboard
+                port:
+                  number: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: buckit
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-management-api-internal
+  namespace: buckit
+spec:
+  podSelector:
+    matchLabels:
+      app: management-api
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: dashboard
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 3001
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-public-edge-pods
+  namespace: buckit
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: ["s3-gateway", "dashboard", "worker"]
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 3000
+        - protocol: TCP
+          port: 3002
+        - protocol: TCP
+          port: 3003

@@ -16,6 +16,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@buckit/crypto": "workspace:*",
     "@buckit/db": "workspace:*",
     "@buckit/logger": "workspace:*",
     "better-auth": "^1.7.30",

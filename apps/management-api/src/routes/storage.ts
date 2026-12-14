@@ -1,4 +1,5 @@
 import type { BuckItPrismaClient } from "@buckit/db";
+import type { UsageMeteringService } from "@buckit/metering";
 import { BucketStorageService, StoragePolicyService } from "@buckit/storage";
 import type { ActorResolver } from "./actor-middleware.js";
 import type { ManagementApiInstance } from "./types.js";
@@ -6,6 +7,7 @@ import type { ManagementApiInstance } from "./types.js";
 export interface RegisterStorageRoutesOptions {
   prisma: BuckItPrismaClient;
   requireActor: ActorResolver;
+  metering?: UsageMeteringService | undefined;
 }
 
 function headerString(val: string | string[] | undefined): string | undefined {
@@ -36,6 +38,7 @@ export function registerStorageRoutes(
   const storageService = new BucketStorageService({
     prisma: options.prisma,
     policyService,
+    metering: options.metering,
   });
 
   // ── Storage Policies ──────────────────────────────────────────────────────
@@ -202,16 +205,15 @@ export function registerStorageRoutes(
 
   app.get<{
     Params: { orgId: string; bucketId: string };
-    Querystring: { prefix?: string; limit?: string };
+    Querystring: { prefix?: string; cursor?: string; limit?: string };
   }>("/api/v1/orgs/:orgId/buckets/:bucketId/objects", async (request) => {
     const actor = await options.requireActor(request);
-    const objects = await storageService.listObjects(
+    return storageService.listObjectsPage(
       actor,
       request.params.orgId,
       request.params.bucketId,
       request.query,
     );
-    return { objects };
   });
 
   app.get<{ Params: { orgId: string; bucketId: string }; Querystring: { key: string } }>(

@@ -138,4 +138,48 @@ describe("@buckit/env", () => {
     expect(err.message).not.toContain("super-sensitive-secret-123");
     expect(err.message).not.toContain(secretLikeValue);
   });
+
+  it("parses s3-gateway protocol defaults and validates optional KMS keyring", () => {
+    const defaults = parseEnv(
+      s3GatewayEnvSchema,
+      {
+        DATABASE_URL: "postgres://buckit:secret@localhost:5432/buckit",
+      },
+      "s3-gateway",
+    );
+    expect(defaults.S3_REGION).toBe("us-east-1");
+    expect(defaults.S3_MAX_CLOCK_SKEW_SECONDS).toBe(900);
+    expect(defaults.S3_ALLOW_UNSIGNED_PAYLOAD).toBe(true);
+    expect(defaults.S3_ALLOW_STREAMING_PAYLOAD).toBe(true);
+
+    const configured = parseEnv(
+      s3GatewayEnvSchema,
+      {
+        DATABASE_URL: "postgres://buckit:secret@localhost:5432/buckit",
+        S3_REGION: "eu-central-1",
+        S3_MAX_CLOCK_SKEW_SECONDS: "300",
+        S3_ALLOW_UNSIGNED_PAYLOAD: "false",
+        S3_ALLOW_STREAMING_PAYLOAD: "false",
+        CREDENTIALS_ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
+        CREDENTIALS_ACTIVE_KEY_ID: TEST_ENCRYPTION_KEY_ID,
+      },
+      "s3-gateway",
+    );
+    expect(configured.S3_REGION).toBe("eu-central-1");
+    expect(configured.S3_MAX_CLOCK_SKEW_SECONDS).toBe(300);
+    expect(configured.S3_ALLOW_UNSIGNED_PAYLOAD).toBe(false);
+    expect(configured.S3_ALLOW_STREAMING_PAYLOAD).toBe(false);
+    expect(configured.CREDENTIALS_ACTIVE_KEY_ID).toBe("k1");
+
+    expect(() =>
+      parseEnv(
+        s3GatewayEnvSchema,
+        {
+          DATABASE_URL: "postgres://buckit:secret@localhost:5432/buckit",
+          CREDENTIALS_ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
+        },
+        "s3-gateway",
+      ),
+    ).toThrow(EnvValidationError);
+  });
 });

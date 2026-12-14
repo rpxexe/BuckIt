@@ -18,8 +18,10 @@
     "@buckit/health": "workspace:*",
     "@buckit/inngest-events": "workspace:*",
     "@buckit/logger": "workspace:*",
+    "@buckit/metering": "workspace:*",
     "@buckit/providers": "workspace:*",
     "@buckit/storage": "workspace:*",
+    "@buckit/telemetry": "workspace:*",
     "inngest": "^4.27.0"
   },
   "devDependencies": {

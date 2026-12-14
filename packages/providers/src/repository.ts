@@ -53,6 +53,8 @@ export class ProviderConnectionRepository {
       lastHealthStatus?: string | null | undefined;
       lastErrorCode?: string | null | undefined;
       lastErrorMessage?: string | null | undefined;
+      rateLimitedUntil?: Date | null | undefined;
+      consecutiveFailures?: number | undefined;
       createdById: string;
     },
   ): Promise<StorageProviderConnection> {
@@ -79,6 +81,10 @@ export class ProviderConnectionRepository {
         lastHealthStatus: data.lastHealthStatus ?? null,
         lastErrorCode: data.lastErrorCode ?? null,
         lastErrorMessage: data.lastErrorMessage ?? null,
+        ...(data.rateLimitedUntil !== undefined ? { rateLimitedUntil: data.rateLimitedUntil } : {}),
+        ...(data.consecutiveFailures !== undefined
+          ? { consecutiveFailures: data.consecutiveFailures }
+          : {}),
         createdById: data.createdById,
       },
     });

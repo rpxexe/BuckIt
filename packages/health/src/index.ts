@@ -15,6 +15,13 @@ import {
   type BuckItLogLevel,
   type BuckItLogger,
 } from "@buckit/logger";
+import {
+  TRACEPARENT_HEADER,
+  formatTraceparent,
+  parseTraceparent,
+  type RedisRateLimitClient,
+  type ServiceTelemetry,
+} from "@buckit/telemetry";
 import { Redis } from "ioredis";
 
 export interface DependencyCheckResult {
@@ -47,6 +54,7 @@ export interface ReadinessEvaluation {
 
 export interface RedisProbe {
   check(): Promise<DependencyCheckResult>;
+  rateLimitClient: RedisRateLimitClient;
   close(): Promise<void>;
 }
 
@@ -65,7 +73,27 @@ export function createRedisProbe(redisUrl: string, timeoutMs = 1500): RedisProbe
   // Prevent unhandled error event crashes during transient Redis outages.
   client.on("error", () => {});
 
+  const ensureConnected = async () => {
+    if (client.status === "wait") {
+      await client.connect();
+    }
+  };
+
   return {
+    rateLimitClient: {
+      incr: async (key: string) => {
+        await ensureConnected();
+        return client.incr(key);
+      },
+      pexpire: async (key: string, milliseconds: number) => {
+        await ensureConnected();
+        return client.pexpire(key, milliseconds);
+      },
+      pttl: async (key: string) => {
+        await ensureConnected();
+        return client.pttl(key);
+      },
+    },
     async check(): Promise<DependencyCheckResult> {
       const startedAt = performance.now();
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -188,27 +216,66 @@ export interface CreateNodeOperationalServerOptions {
   logger: BuckItLogger;
   checkPostgres: () => Promise<PostgresHealthResult>;
   checkRedis?: (() => Promise<DependencyCheckResult>) | undefined;
+  telemetry?: ServiceTelemetry | undefined;
+  requestTimeoutMs?: number | undefined;
+  headersTimeoutMs?: number | undefined;
+  keepAliveTimeoutMs?: number | undefined;
   fallbackHandler?: FallbackRouteHandler | undefined;
 }
 
 /**
- * Creates a node:http server with request-ID propagation, structured access logs,
- * and standard /healthz and /readyz endpoints.
+ * Creates a node:http server with request-ID propagation, W3C traceparent tracing,
+ * Prometheus /metrics exposition, structured access logs, and /healthz /readyz endpoints.
  */
 export function createNodeOperationalServer(options: CreateNodeOperationalServerOptions): Server {
   const startedAtMs = Date.now();
 
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     const requestId = resolveRequestId(req.headers[REQUEST_ID_HEADER]);
     res.setHeader(REQUEST_ID_HEADER, requestId);
 
     const requestStart = performance.now();
     const rawUrl = req.url ?? "/";
     const pathname = rawUrl.split("?", 1)[0] ?? "/";
+    const incomingTrace = parseTraceparent(req.headers[TRACEPARENT_HEADER]);
+    const span = options.telemetry?.tracer.startSpan(`${req.method ?? "GET"} ${pathname}`, {
+      kind: "SERVER",
+      parent: incomingTrace,
+      attributes: {
+        "http.method": req.method ?? "GET",
+        "url.path": pathname,
+        "buckit.request_id": requestId,
+      },
+    });
+    if (span) {
+      res.setHeader(TRACEPARENT_HEADER, formatTraceparent(span.context));
+    }
+
+    const reqCtx = {
+      requestId,
+      ...(span ? { traceId: span.context.traceId, spanId: span.context.spanId } : {}),
+    };
 
     res.on("finish", () => {
       const durationMs = Math.round(performance.now() - requestStart);
-      runWithRequestContext({ requestId }, () => {
+      if (span) {
+        span.setAttributes({ "http.status_code": res.statusCode });
+        span.setStatus(res.statusCode >= 500 ? "ERROR" : "OK");
+        span.end();
+      }
+      options.telemetry?.metrics.incCounter(
+        "buckit_http_requests_total",
+        "Total HTTP requests handled by service",
+        1,
+        { method: req.method ?? "GET", status: String(res.statusCode) },
+      );
+      options.telemetry?.metrics.observeHistogram(
+        "buckit_http_request_duration_ms",
+        "HTTP request latency in milliseconds",
+        durationMs,
+        { method: req.method ?? "GET" },
+      );
+      runWithRequestContext(reqCtx, () => {
         options.logger.info(
           {
             method: req.method,
@@ -221,7 +288,7 @@ export function createNodeOperationalServer(options: CreateNodeOperationalServer
       });
     });
 
-    void runWithRequestContext({ requestId }, async () => {
+    void runWithRequestContext(reqCtx, async () => {
       try {
         if (req.method === "GET" && pathname === "/healthz") {
           writeJsonResponse(res, 200, buildHealthPayload(options.service, startedAtMs));
@@ -235,6 +302,15 @@ export function createNodeOperationalServer(options: CreateNodeOperationalServer
             checkRedis: options.checkRedis,
           });
           writeJsonResponse(res, readiness.statusCode, readiness.body);
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/metrics" && options.telemetry) {
+          const body = options.telemetry.metrics.renderPrometheusMetrics();
+          res.statusCode = 200;
+          res.setHeader("content-type", "text/plain; version=0.0.4; charset=utf-8");
+          res.setHeader("cache-control", "no-store");
+          res.end(body);
           return;
         }
 
@@ -253,6 +329,7 @@ export function createNodeOperationalServer(options: CreateNodeOperationalServer
           requestId,
         });
       } catch (error) {
+        span?.recordException(error);
         options.logger.error({ err: error, path: pathname }, "unhandled request error");
         if (!res.headersSent) {
           writeJsonResponse(res, 500, {
@@ -266,6 +343,18 @@ export function createNodeOperationalServer(options: CreateNodeOperationalServer
       }
     });
   });
+
+  if (options.requestTimeoutMs !== undefined) {
+    server.requestTimeout = options.requestTimeoutMs;
+  }
+  if (options.headersTimeoutMs !== undefined) {
+    server.headersTimeout = options.headersTimeoutMs;
+  }
+  if (options.keepAliveTimeoutMs !== undefined) {
+    server.keepAliveTimeout = options.keepAliveTimeoutMs;
+  }
+
+  return server;
 }
 
 export interface RuntimeDependencyConfig {
@@ -281,6 +370,7 @@ export interface RuntimeDependencies {
   pool: PgPool;
   checkPostgres: () => Promise<PostgresHealthResult>;
   checkRedis?: (() => Promise<DependencyCheckResult>) | undefined;
+  rateLimitRedis?: RedisRateLimitClient | undefined;
   close: () => Promise<void>;
 }
 
@@ -302,6 +392,7 @@ export function createRuntimeDependencies(config: RuntimeDependencyConfig): Runt
     pool,
     checkPostgres: () => checkPostgresHealth(pool, config.databaseHealthTimeoutMs),
     checkRedis: redisProbe ? () => redisProbe.check() : undefined,
+    rateLimitRedis: redisProbe?.rateLimitClient,
     close: async () => {
       await Promise.all([closePgPool(pool), redisProbe ? redisProbe.close() : Promise.resolve()]);
     },

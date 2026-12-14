@@ -2,6 +2,7 @@ import { Inngest, eventType } from "inngest";
 import { z } from "zod";
 
 export const DRIVE_REFRESH_REQUESTED_EVENT = "buckit/provider.gdrive.refresh.requested" as const;
+export const RECONCILIATION_RUN_REQUESTED_EVENT = "buckit/reconciliation.run.requested" as const;
 
 export const driveRefreshRequestedDataSchema = z.object({
   organizationId: z.string().uuid(),
@@ -13,6 +14,20 @@ export type DriveRefreshRequestedData = z.infer<typeof driveRefreshRequestedData
 
 export const driveRefreshRequestedEvent = eventType(DRIVE_REFRESH_REQUESTED_EVENT, {
   schema: driveRefreshRequestedDataSchema,
+});
+
+export const reconciliationRunRequestedDataSchema = z.object({
+  organizationId: z.string().uuid().optional(),
+  scope: z
+    .enum(["all", "incomplete_uploads", "orphans", "abandoned_multiparts", "dead_letters", "reservations"])
+    .optional(),
+  requestedByUserId: z.string().uuid().optional(),
+});
+
+export type ReconciliationRunRequestedData = z.infer<typeof reconciliationRunRequestedDataSchema>;
+
+export const reconciliationRunRequestedEvent = eventType(RECONCILIATION_RUN_REQUESTED_EVENT, {
+  schema: reconciliationRunRequestedDataSchema,
 });
 
 export interface CreateInngestClientOptions {

@@ -28,6 +28,7 @@ import {
   type DbClient,
 } from "@buckit/identity";
 import { ProviderConnectionRepository, type SanitizedProviderConnection } from "@buckit/providers";
+import type { UsageMeteringService } from "@buckit/metering";
 import { InvalidUploadStateTransitionError, ObjectPreconditionFailedError } from "./errors.js";
 import {
   claimIdempotentOperation,
@@ -55,12 +56,13 @@ export const ALLOWED_UPLOAD_TRANSITIONS: Record<
 > = {
   INITIATED: ["RESERVED", "FAILED"],
   RESERVED: ["UPLOADING", "FAILED"],
-  UPLOADING: ["PROVIDER_STORED", "FAILED", "RECONCILIATION_REQUIRED"],
+  UPLOADING: ["PROVIDER_STORED", "FAILED", "RECONCILIATION_REQUIRED", "ABORTED"],
   PROVIDER_STORED: ["COMMITTING", "FAILED", "RECONCILIATION_REQUIRED"],
   COMMITTING: ["COMPLETED", "FAILED", "RECONCILIATION_REQUIRED"],
   COMPLETED: [],
   FAILED: [],
   RECONCILIATION_REQUIRED: ["FAILED", "COMPLETED"],
+  ABORTED: [],
 };
 
 export function assertValidUploadTransition(
@@ -168,11 +170,18 @@ export interface SanitizedUploadOperation {
   reservations?: SanitizedStorageReservation[] | undefined;
 }
 
+export interface ListObjectsPageResult {
+  objects: SanitizedStorageObject[];
+  nextCursor: string | null;
+  isTruncated: boolean;
+}
+
 export interface ReserveUploadResult {
   upload: SanitizedUploadOperation;
   reservation: SanitizedStorageReservation;
   segment: SanitizedObjectSegment;
   selectedConnection: SanitizedProviderConnection;
+  usedFallback: boolean;
   usedStaleQuota: boolean;
   quotaConfidenceAtPlacement: QuotaConfidence;
   isCapacityGuaranteed: boolean;
@@ -310,6 +319,7 @@ export class BucketStorageService {
   private readonly connectionRepo: ProviderConnectionRepository;
   private readonly auditRepo: AuditEventRepository;
   private readonly policyService: StoragePolicyService;
+  private readonly metering: UsageMeteringService | undefined;
 
   constructor(deps: {
     prisma: BuckItPrismaClient;
@@ -318,12 +328,14 @@ export class BucketStorageService {
     connectionRepo?: ProviderConnectionRepository | undefined;
     auditRepo?: AuditEventRepository | undefined;
     policyService?: StoragePolicyService | undefined;
+    metering?: UsageMeteringService | undefined;
   }) {
     this.prisma = deps.prisma;
     this.membershipRepo = deps.membershipRepo ?? new MembershipRepository();
     this.projectRepo = deps.projectRepo ?? new ProjectRepository();
     this.connectionRepo = deps.connectionRepo ?? new ProviderConnectionRepository();
     this.auditRepo = deps.auditRepo ?? new AuditEventRepository();
+    this.metering = deps.metering;
     this.policyService =
       deps.policyService ??
       new StoragePolicyService({
@@ -431,6 +443,11 @@ export class BucketStorageService {
     if (!project) {
       throw new NotFoundError("Project not found in organization");
     }
+
+    await this.metering?.enforceResourceCountLimit({
+      organizationId: context.organizationId,
+      resource: "MAX_BUCKETS",
+    });
 
     try {
       const created = await runInTransaction(this.prisma, async (tx) => {
@@ -643,13 +660,72 @@ export class BucketStorageService {
         bucketId: bucket.id,
         organizationId: context.organizationId,
         status: "ACTIVE",
-        ...(query.prefix ? { key: { startsWith: query.prefix } } : {}),
+        ...(query.prefix || query.cursor
+          ? {
+              AND: [
+                ...(query.prefix ? [{ key: { startsWith: query.prefix } }] : []),
+                ...(query.cursor ? [{ key: { gt: query.cursor } }] : []),
+              ],
+            }
+          : {}),
       },
       take: query.limit,
       orderBy: { key: "asc" },
     });
 
     return objects.map((obj) => toSanitizedObject(obj));
+  }
+
+  async listObjectsPage(
+    actor: AuthenticatedActor,
+    organizationId: string,
+    bucketId: string,
+    rawQuery?: unknown,
+  ): Promise<ListObjectsPageResult> {
+    const validBucketId = validateInput(uuidSchema, bucketId);
+    const query = validateInput(listObjectsQuerySchema, rawQuery ?? {});
+    const context = await requireActiveOrgMembership(
+      this.prisma,
+      this.membershipRepo,
+      actor,
+      organizationId,
+      PERMISSIONS.OBJECT_READ,
+    );
+
+    const bucket = await this.prisma.bucket.findFirst({
+      where: { id: validBucketId, organizationId: context.organizationId, status: "ACTIVE" },
+    });
+    if (!bucket) {
+      throw new NotFoundError("Bucket not found");
+    }
+
+    const rows = await this.prisma.storageObject.findMany({
+      where: {
+        bucketId: bucket.id,
+        organizationId: context.organizationId,
+        status: "ACTIVE",
+        ...(query.prefix || query.cursor
+          ? {
+              AND: [
+                ...(query.prefix ? [{ key: { startsWith: query.prefix } }] : []),
+                ...(query.cursor ? [{ key: { gt: query.cursor } }] : []),
+              ],
+            }
+          : {}),
+      },
+      take: query.limit + 1,
+      orderBy: { key: "asc" },
+    });
+
+    const isTruncated = rows.length > query.limit;
+    const sliced = isTruncated ? rows.slice(0, query.limit) : rows;
+    const last = sliced[sliced.length - 1];
+
+    return {
+      objects: sliced.map((obj) => toSanitizedObject(obj)),
+      isTruncated,
+      nextCursor: isTruncated && last ? last.key : null,
+    };
   }
 
   async getObject(
@@ -716,6 +792,13 @@ export class BucketStorageService {
 
       const obj = await tx.storageObject.findUnique({
         where: { bucketId_key: { bucketId: validBucketId, key: validKey } },
+        include: {
+          segments: {
+            where: { isCurrent: true },
+            orderBy: { segmentIndex: "asc" },
+            include: { providerConnection: true },
+          },
+        },
       });
 
       if (!obj || obj.organizationId !== context.organizationId || obj.status !== "ACTIVE") {
@@ -730,6 +813,19 @@ export class BucketStorageService {
       await tx.objectSegment.updateMany({
         where: { objectId: obj.id, isCurrent: true },
         data: { status: "ORPHANED", isCurrent: false, supersededAt: now },
+      });
+
+      await this.metering?.recordObjectDeletionInTx(tx, {
+        organizationId: context.organizationId,
+        bucketId: validBucketId,
+        deletionId: `${obj.id}:${obj.currentVersion.toString()}`,
+        deletedObjectBytes: obj.sizeBytes,
+        deletedSegments: obj.segments.map((seg) => ({
+          providerConnectionId: seg.providerConnectionId,
+          providerType: seg.providerConnection.providerType,
+          sizeBytes: seg.sizeBytes,
+        })),
+        occurredAt: now,
       });
 
       await this.auditRepo.record(tx, {
@@ -978,6 +1074,19 @@ export class BucketStorageService {
         throw new NotFoundError("Bucket not found");
       }
 
+      await this.policyService.prepareAndLockPolicyInTx(tx, {
+        organizationId: context.organizationId,
+        projectId: bucket.projectId,
+        explicitPolicyId: input.storagePolicyId ?? op.storagePolicyId ?? null,
+        bucketDefaultPolicyId: bucket.defaultStoragePolicyId,
+      });
+
+      await this.metering?.enforceAndReserveUploadQuotaInTx(tx, {
+        organizationId: context.organizationId,
+        requiredBytes: op.expectedBytes,
+        now,
+      });
+
       const placement: PlacementReservationResult = await this.policyService.selectAndReserveInTx(
         tx,
         {
@@ -1027,6 +1136,7 @@ export class BucketStorageService {
         reservation: toSanitizedReservation(placement.reservation),
         segment: toSanitizedSegment(placement.segment),
         selectedConnection: placement.selectedConnection,
+        usedFallback: placement.usedFallback,
         usedStaleQuota: placement.usedStaleQuota,
         quotaConfidenceAtPlacement: placement.quotaConfidenceAtPlacement,
         isCapacityGuaranteed: false,
@@ -1128,6 +1238,12 @@ export class BucketStorageService {
         },
       });
 
+      await this.metering?.enforceAndReserveUploadQuotaInTx(tx, {
+        organizationId: context.organizationId,
+        requiredBytes: op.expectedBytes,
+        now,
+      });
+
       const placement = await this.policyService.selectAndReserveInTx(tx, {
         organizationId: context.organizationId,
         bucketId: bucket.id,
@@ -1157,6 +1273,7 @@ export class BucketStorageService {
         reservation: toSanitizedReservation(placement.reservation),
         segment: toSanitizedSegment(placement.segment),
         selectedConnection: placement.selectedConnection,
+        usedFallback: placement.usedFallback,
         usedStaleQuota: placement.usedStaleQuota,
         quotaConfidenceAtPlacement: placement.quotaConfidenceAtPlacement,
         isCapacityGuaranteed: false,
@@ -1438,7 +1555,10 @@ export class BucketStorageService {
           id_organizationId: { id: validUploadId, organizationId: context.organizationId },
         },
         include: {
-          segments: { orderBy: { segmentIndex: "asc" } },
+          segments: {
+            orderBy: { segmentIndex: "asc" },
+            include: { providerConnection: true },
+          },
           storageReservations: { orderBy: { id: "asc" } },
         },
       });
@@ -1528,6 +1648,14 @@ export class BucketStorageService {
 
       const nextVersion = existingObj ? existingObj.currentVersion + 1n : 1n;
       const committedBytes = input.actualBytes ?? op.actualBytes ?? op.expectedBytes;
+      const replacedObjectBytes = activeExisting ? activeExisting.sizeBytes : 0n;
+      const supersededSegments =
+        this.metering && activeExisting
+          ? await tx.objectSegment.findMany({
+              where: { objectId: activeExisting.id, isCurrent: true },
+              include: { providerConnection: true },
+            })
+          : [];
 
       if (existingObj) {
         await tx.objectSegment.updateMany({
@@ -1599,6 +1727,10 @@ export class BucketStorageService {
         );
       }
 
+      const reservedBytesToRelease = op.storageReservations
+        .filter((r) => r.status === "ACTIVE")
+        .reduce((sum, r) => sum + r.reservedBytes, 0n);
+
       for (const resv of op.storageReservations) {
         if (resv.status !== "ACTIVE") {
           continue;
@@ -1614,6 +1746,11 @@ export class BucketStorageService {
             resv.providerConnectionId,
           );
           if (conn) {
+            const resvSegments = op.segments.filter((s) => s.storageReservationId === resv.id);
+            const resvActualBytes =
+              resvSegments.length > 0
+                ? resvSegments.reduce((sum, s) => sum + s.sizeBytes, 0n)
+                : committedBytes;
             const nextReserved =
               conn.reservedBytes > resv.reservedBytes
                 ? conn.reservedBytes - resv.reservedBytes
@@ -1623,16 +1760,37 @@ export class BucketStorageService {
             };
             if (conn.providerType === "GOOGLE_DRIVE" && conn.quotaAvailableBytes !== null) {
               const nextAvail =
-                conn.quotaAvailableBytes > committedBytes
-                  ? conn.quotaAvailableBytes - committedBytes
+                conn.quotaAvailableBytes > resvActualBytes
+                  ? conn.quotaAvailableBytes - resvActualBytes
                   : 0n;
               updateData.quotaAvailableBytes = nextAvail;
-              updateData.quotaUsedBytes = (conn.quotaUsedBytes ?? 0n) + committedBytes;
+              updateData.quotaUsedBytes = (conn.quotaUsedBytes ?? 0n) + resvActualBytes;
             }
             await this.connectionRepo.update(tx, context.organizationId, conn.id, updateData);
           }
         }
       }
+
+      await this.metering?.commitStorageUploadInTx(tx, {
+        organizationId: context.organizationId,
+        bucketId: validBucketId,
+        uploadOperationId: op.id,
+        operation: "ControlPlaneCommitUpload",
+        actualBytes: committedBytes,
+        replacedObjectBytes,
+        reservedBytesToRelease,
+        committedSegments: op.segments.map((seg) => ({
+          providerConnectionId: seg.providerConnectionId,
+          providerType: seg.providerConnection.providerType,
+          sizeBytes: seg.sizeBytes > 0n ? seg.sizeBytes : committedBytes,
+        })),
+        supersededSegments: supersededSegments.map((seg) => ({
+          providerConnectionId: seg.providerConnectionId,
+          providerType: seg.providerConnection.providerType,
+          sizeBytes: seg.sizeBytes,
+        })),
+        occurredAt: now,
+      });
 
       const finalUpload = await tx.uploadOperation.update({
         where: { id_organizationId: { id: op.id, organizationId: context.organizationId } },
@@ -1901,6 +2059,7 @@ export class BucketStorageService {
       );
     }
 
+    let releasedTotal = 0n;
     for (const resv of reservations) {
       if (resv.status !== "ACTIVE") {
         continue;
@@ -1910,6 +2069,7 @@ export class BucketStorageService {
         data: { status: targetStatus, releasedAt: now },
       });
       if (claimed.count > 0) {
+        releasedTotal += resv.reservedBytes;
         const conn = await this.connectionRepo.findById(
           tx,
           organizationId,
@@ -1923,6 +2083,10 @@ export class BucketStorageService {
           });
         }
       }
+    }
+
+    if (releasedTotal > 0n) {
+      await this.metering?.adjustReservationBytesInTx(tx, organizationId, -releasedTotal, now);
     }
   }
 
@@ -1976,6 +2140,13 @@ export class BucketStorageService {
             reservedBytes: nextReserved,
           });
         }
+
+        await this.metering?.adjustReservationBytesInTx(
+          tx,
+          item.organizationId,
+          -item.reservedBytes,
+          now,
+        );
 
         const upload = await tx.uploadOperation.findUnique({
           where: { id: item.uploadOperationId },

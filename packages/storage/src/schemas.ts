@@ -66,6 +66,7 @@ export const storagePolicyModeSchema = z.enum([
 
 export const allocationPolicySchema = z.enum(["MOST_AVAILABLE", "ROUND_ROBIN", "PRIORITY"]);
 export const policyMemberStatusSchema = z.enum(["ACTIVE", "DRAINING", "DISABLED"]);
+export const placementFailurePolicySchema = z.enum(["FAIL_FAST", "FALLBACK_TO_SECONDARY"]);
 
 export const policyGroupMemberInputSchema = z.object({
   providerConnectionId: z.string().uuid("providerConnectionId must be a valid UUID"),
@@ -112,9 +113,17 @@ export const createStoragePolicyInputSchema = z
     quotaStaleAfterSeconds: z.coerce.number().int().min(60).max(86400).default(3600),
     minFreeReserveBytes: nonNegativeBigIntSchema.default(0n),
     allowStaleQuota: z.boolean().default(false),
+    failurePolicy: placementFailurePolicySchema.optional(),
     members: z.array(policyGroupMemberInputSchema).max(100).optional(),
   })
   .superRefine((data, ctx) => {
+    if (data.mode === "PINNED_PROVIDER" && data.failurePolicy === "FALLBACK_TO_SECONDARY") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["failurePolicy"],
+        message: "PINNED_PROVIDER policies must use FAIL_FAST failurePolicy",
+      });
+    }
     if (data.mode === "PINNED_PROVIDER" && !data.pinnedProviderConnectionId) {
       ctx.addIssue({
         code: "custom",
@@ -159,6 +168,7 @@ export const updateStoragePolicyInputSchema = z
     quotaStaleAfterSeconds: z.coerce.number().int().min(60).max(86400).optional(),
     minFreeReserveBytes: nonNegativeBigIntSchema.optional(),
     allowStaleQuota: z.boolean().optional(),
+    failurePolicy: placementFailurePolicySchema.optional(),
   })
   .refine(
     (data) =>
@@ -170,7 +180,8 @@ export const updateStoragePolicyInputSchema = z
       data.preferredPoolId !== undefined ||
       data.quotaStaleAfterSeconds !== undefined ||
       data.minFreeReserveBytes !== undefined ||
-      data.allowStaleQuota !== undefined,
+      data.allowStaleQuota !== undefined ||
+      data.failurePolicy !== undefined,
     { message: "At least one updatable field is required" },
   );
 
@@ -290,5 +301,6 @@ export const resolveReconciliationInputSchema = z
 
 export const listObjectsQuerySchema = z.object({
   prefix: z.string().max(1024).optional(),
+  cursor: z.string().max(1024).optional(),
   limit: z.coerce.number().int().min(1).max(1000).default(100),
 });

@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1.7
+FROM node:24-alpine AS base
+RUN corepack enable && apk add --no-cache openssl
+WORKDIR /app
+
+FROM base AS deps
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/dashboard/package.json apps/dashboard/package.json
+COPY apps/management-api/package.json apps/management-api/package.json
+COPY apps/s3-gateway/package.json apps/s3-gateway/package.json
+COPY apps/worker/package.json apps/worker/package.json
+COPY packages/config/package.json packages/config/package.json
+COPY packages/crypto/package.json packages/crypto/package.json
+COPY packages/db/package.json packages/db/package.json
+COPY packages/env/package.json packages/env/package.json
+COPY packages/health/package.json packages/health/package.json
+COPY packages/identity/package.json packages/identity/package.json
+COPY packages/inngest-events/package.json packages/inngest-events/package.json
+COPY packages/logger/package.json packages/logger/package.json
+COPY packages/metering/package.json packages/metering/package.json
+COPY packages/providers/package.json packages/providers/package.json
+COPY packages/s3-protocol/package.json packages/s3-protocol/package.json
+COPY packages/storage/package.json packages/storage/package.json
+COPY packages/telemetry/package.json packages/telemetry/package.json
+RUN pnpm install --frozen-lockfile
+
+FROM deps AS builder
+ARG SERVICE_NAME=s3-gateway
+COPY tsconfig* turbo.json ./
+COPY packages ./packages
+COPY apps/${SERVICE_NAME} ./apps/${SERVICE_NAME}
+RUN pnpm --filter @buckit/${SERVICE_NAME}... build
+
+FROM node:24-alpine AS runner
+ARG SERVICE_NAME=s3-gateway
+ARG SERVICE_PORT=3002
+RUN apk add --no-cache tini wget && addgroup -g 10001 -S buckit && adduser -u 10001 -S buckit -G buckit
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=${SERVICE_PORT}
+ENV SERVICE_NAME=${SERVICE_NAME}
+COPY --from=builder --chown=buckit:buckit /app/node_modules ./node_modules
+COPY --from=builder --chown=buckit:buckit /app/packages ./packages
+COPY --from=builder --chown=buckit:buckit /app/apps/${SERVICE_NAME} ./apps/${SERVICE_NAME}
+USER buckit
+EXPOSE ${SERVICE_PORT}
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -qO- "http://127.0.0.1:${PORT}/healthz" || exit 1
+ENTRYPOINT ["/sbin/tini", "--"]
+CMD ["sh", "-c", "exec node apps/${SERVICE_NAME}/dist/server.js"]
